@@ -65,7 +65,7 @@
 		rscc = <0x03de0000>;             // kgsl-3d0 "rscc"
 		smmu = <0x03da0000>;             // kgsl-smmu@3da0000
 		pdc = <0x0b290000>;              // qcom,gmu "kgsl_gmu_pdc_cfg"
-		qfprom = <0x00784000>;           // qfprom@784000 (gpu_speed_bin@17b -> 0x78417b)
+		qfprom = <0x00780000>;           // qfprom@780000 (adreno.c adds 0x4000 -> 0x78417b)
 		tsens = <0x0c265000>;            // tsens@c223000 "tsens_tm_physical"
 	};
 

@@ -469,10 +469,33 @@ tcm_get_bits(const uint8_t *buf, uint32_t buf_len, uint32_t bit_off, uint32_t bi
 	return true;
 }
 
+static uint32_t
+tcm_loop_bits(uint32_t start_idx)
+{
+	uint32_t bits = 0;
+
+	for (uint32_t i = start_idx; i < report_cfg_len; i++) {
+		uint8_t c = report_cfg[i];
+
+		if (c == TCM_TOUCH_END || c == TCM_TOUCH_FOREACH_END) {
+			break;
+		}
+		if (c == TCM_TOUCH_PAD_TO_NEXT_BYTE || c == TCM_TOUCH_FOREACH_ACTIVE_OBJECT ||
+		    c == TCM_TOUCH_FOREACH_OBJECT) {
+			continue;
+		}
+		if (i + 1 >= report_cfg_len) {
+			break;
+		}
+		bits += report_cfg[++i];
+	}
+	return bits;
+}
+
 static bool
 tcm_parse_touch_report(const uint8_t *payload, uint32_t payload_len, struct tcm_frame *frame)
 {
-	uint32_t idx = 0, offset = 0, next = 0, end_of_foreach = report_cfg_len;
+	uint32_t idx = 0, offset = 0, next = 0, end_of_foreach = report_cfg_len, loop_bits = 0;
 	uint32_t obj = 0, active_count = 0, seen_objs = 0, iters = 0;
 	uint8_t status[TCM_CONTACTS] = { 0 };
 	bool active_only = false, has_active_count = false;
@@ -492,6 +515,24 @@ tcm_parse_touch_report(const uint8_t *payload, uint32_t payload_len, struct tcm_
 			obj = 0;
 			next = idx;
 			active_only = true;
+			loop_bits = tcm_loop_bits(idx);
+			if (loop_bits == 0 || offset + loop_bits > payload_len * 8) {
+				while (idx < report_cfg_len) {
+					uint8_t c = report_cfg[idx++];
+
+					if (c == TCM_TOUCH_END) {
+						goto done;
+					}
+					if (c == TCM_TOUCH_FOREACH_END) {
+						end_of_foreach = idx;
+						break;
+					}
+					if (c != TCM_TOUCH_PAD_TO_NEXT_BYTE && c != TCM_TOUCH_FOREACH_OBJECT &&
+					    idx < report_cfg_len) {
+						idx++;
+					}
+				}
+			}
 			break;
 		case TCM_TOUCH_FOREACH_OBJECT:
 			obj = 0;
@@ -506,7 +547,7 @@ tcm_parse_touch_report(const uint8_t *payload, uint32_t payload_len, struct tcm_
 					if (seen_objs < active_count) {
 						idx = next;
 					}
-				} else if (offset < payload_len * 8) {
+				} else if (loop_bits > 0 && offset + loop_bits <= payload_len * 8) {
 					idx = next;
 				}
 			} else {
@@ -584,18 +625,11 @@ tcm_parse_touch_report(const uint8_t *payload, uint32_t payload_len, struct tcm_
 			}
 			break;
 		default:
-			if (code == TCM_TOUCH_TIMESTAMP || (code >= 10 && code <= 25) ||
-			    code == TCM_TOUCH_TUNING_GAUSSIAN_WIDTHS ||
-			    code == TCM_TOUCH_TUNING_SMALL_OBJECT_PARAMS ||
-			    code == TCM_TOUCH_TUNING_0D_BUTTONS_VARIANCE) {
-				if (idx >= report_cfg_len) {
-					return false;
-				}
-				bits = report_cfg[idx++];
-				offset += bits;
-			} else {
+			if (idx >= report_cfg_len) {
 				return false;
 			}
+			bits = report_cfg[idx++];
+			offset += bits;
 			break;
 		}
 	}
