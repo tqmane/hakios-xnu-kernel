@@ -161,7 +161,7 @@ jobs:
       - name: Build loader-lemonadep.efi, loader-qemu.efi, and OpenDuet.bin
         run: |
           mkdir -p out-linux/lemonadep out-linux/qemu
-          LOADER_CFLAGS="-DPAYLOAD_BASE=0x100000000ULL -DZERO_FLASH_NO_LOGDUMP" LOADER_OUT=out-linux/lemonadep arch/arm64/boot/build.sh
+          LOADER_CFLAGS="-DPAYLOAD_BASE=0x100000000ULL -DMAX_MEM_SIZE=0x1C0000000ULL -DZERO_FLASH_NO_LOGDUMP" LOADER_OUT=out-linux/lemonadep arch/arm64/boot/build.sh
           mv out-linux/lemonadep/loader.efi out-linux/loader-lemonadep.efi
           LOADER_OUT=out-linux/qemu arch/arm64/boot/build.sh
           mv out-linux/qemu/loader.efi out-linux/loader-qemu.efi
