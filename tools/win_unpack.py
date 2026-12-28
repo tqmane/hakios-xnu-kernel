@@ -129,6 +129,8 @@ def extract_apfs(dmg_path: pathlib.Path, dst_dir: pathlib.Path, manifest_path: p
                 count += 1
                 if count % 10000 == 0:
                     print(f'win_unpack: {dst_dir.name}: {count} entries extracted...', flush=True)
+        if count == 0:
+            raise RuntimeError(f'extracted 0 entries from {dmg_path.name}; refusing to mark done')
         os.replace(manifest_tmp, manifest_path)
         if var_skel_path is not None:
             write_var_skel(var_skel_path, var_dirs, var_links)

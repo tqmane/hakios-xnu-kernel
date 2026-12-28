@@ -55,6 +55,7 @@ BTNODE_HASHED = 0x0008
 BTNODE_NOHEADER = 0x0010
 
 BTREE_PHYSICAL = 0x00000010
+BTREE_HASHED = 0x00000100
 
 BTREE_NODE_DATA_OFF = 56      # where btn_data starts, i.e. sizeof(btree_node_phys)
 BTREE_INFO_SIZE = 40          # sizeof(btree_info), kept at the end of a root node
@@ -176,12 +177,23 @@ def checksum_ok(block):
 
 class RawImage:
     def __init__(self, path):
-        self.fd = os.open(path, os.O_RDONLY)
+        self.fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
         self.size = os.lseek(self.fd, 0, os.SEEK_END)
         self.path = path
 
     def read(self, off, length):
-        return os.pread(self.fd, length, off)
+        if hasattr(os, "pread"):
+            return os.pread(self.fd, length, off)
+        os.lseek(self.fd, off, os.SEEK_SET)
+        chunks = []
+        left = length
+        while left > 0:
+            data = os.read(self.fd, left)
+            if not data:
+                break
+            chunks.append(data)
+            left -= len(data)
+        return b"".join(chunks)
 
     def close(self):
         os.close(self.fd)
@@ -237,7 +249,7 @@ class Blocks:
     def raw(self, addr, count=1):
         return self.image.read(addr * self.block_size, count * self.block_size)
 
-    def get(self, addr, verify=True):
+    def get(self, addr, verify=True, allow_noheader=False):
         b = self.cache.get(addr)
         if b is not None:
             self.cache_hits += 1
@@ -246,10 +258,16 @@ class Blocks:
         if len(b) != self.block_size:
             raise ApfsError("short read at block %d" % addr)
         if verify:
-            self.cksum_checked += 1
-            if not checksum_ok(b):
-                self.cksum_bad += 1
-                raise ApfsError("block %d: bad Fletcher-64 checksum" % addr)
+            is_nohdr = (
+                allow_noheader
+                and b[:32] == b"\0" * 32
+                and (struct.unpack_from("<H", b, 32)[0] & BTNODE_NOHEADER) != 0
+            )
+            if not is_nohdr:
+                self.cksum_checked += 1
+                if not checksum_ok(b):
+                    self.cksum_bad += 1
+                    raise ApfsError("block %d: bad Fletcher-64 checksum" % addr)
         if len(self.cache) >= self.cache_limit:
             # cheap enough: drop a chunk of the cache rather than track an LRU order
             for k in list(self.cache)[:self.cache_limit // 4]:
@@ -327,7 +345,7 @@ class Btree:
         self.name = name
         self.resolve = resolve
         self.root_addr = self._addr(root_oid, physical_hint=True)
-        rb = blocks.get(self.root_addr)
+        rb = blocks.get(self.root_addr, allow_noheader=True)
         (bt_flags, bt_node_size, bt_key_size, bt_val_size) = struct.unpack_from(
             "<IIII", rb, len(rb) - BTREE_INFO_SIZE)
         self.bt_flags = bt_flags
@@ -336,6 +354,8 @@ class Btree:
         self.val_size = bt_val_size
         (self.longest_key, self.longest_val, self.key_count, self.node_count) = \
             struct.unpack_from("<IIQQ", rb, len(rb) - BTREE_INFO_SIZE + 16)
+        self.root_oid = root_oid
+        self.hashed = bool(bt_flags & BTREE_HASHED)
         self.physical = bool(bt_flags & BTREE_PHYSICAL)
         self.root = Node(self.root_addr, rb, blocks.block_size, bt_key_size, bt_val_size)
         self.nodes_read = 0
@@ -351,12 +371,15 @@ class Btree:
 
     def node(self, oid):
         addr = oid if (self.physical or self.resolve is None) else self.resolve(oid)
-        blk = self.blocks.get(addr)
+        blk = self.blocks.get(addr, allow_noheader=True)
         self.nodes_read += 1
         return Node(addr, blk, self.blocks.block_size, self.key_size, self.val_size)
 
     def child(self, node, i):
-        return self.node(node.child_oid(i))
+        cid = node.child_oid(i)
+        if self.hashed and not self.physical:
+            cid += self.root_oid
+        return self.node(cid)
 
     def iter_from(self, less):
         """
@@ -516,7 +539,7 @@ class Container:
                 continue
             try:
                 addr = self.omap.lookup(oid, self.xid)
-                blk = self.blocks.get(addr)
+                blk = self.blocks.get(addr, allow_noheader=True)
             except ApfsError:
                 continue
             if blk[32:36] != APFS_MAGIC:
