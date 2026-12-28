@@ -87,12 +87,12 @@ typedef struct {
 	uint64_t revision;
 	void *start;
 	efi_status (*send)(uint8_t endpoint, uint64_t size, void *buffer);
-	efi_status (EFIAPI *handle_event)(uint32_t *event, uint64_t *size, duet_usb_event_data *data);
-	efi_status (EFIAPI *allocate_transfer_buffer)(uint64_t size, void **buffer);
-	efi_status (EFIAPI *free_transfer_buffer)(void *buffer);
+	efi_status (*handle_event)(uint32_t *event, uint64_t *size, duet_usb_event_data *data);
+	efi_status (*allocate_transfer_buffer)(uint64_t size, void **buffer);
+	efi_status (*free_transfer_buffer)(void *buffer);
 	efi_status (*stop)(void);
 	efi_status (*abort_xfer)(uint8_t endpoint);
-	efi_status (EFIAPI *set_endpoint_stall_state)(uint8_t endpoint, uint8_t state);
+	efi_status (*set_endpoint_stall_state)(uint8_t endpoint, uint8_t state);
 	efi_status (*start_ex)(duet_usb_desc_set *set);
 } duet_usb_device_protocol;
 
@@ -406,7 +406,7 @@ static efi_status dwc3_start_ex(duet_usb_desc_set *set)
 	return EFI_SUCCESS;
 }
 
-static efi_status EFIAPI dwc3_alloc_buf(uint64_t size, void **buffer)
+static efi_status dwc3_alloc_buf(uint64_t size, void **buffer)
 {
 	uint64_t pages = (size + PAGE - 1) / PAGE;
 	uint64_t addr = 0xffffffffULL;
@@ -422,7 +422,7 @@ static efi_status EFIAPI dwc3_alloc_buf(uint64_t size, void **buffer)
 	return EFI_SUCCESS;
 }
 
-static efi_status EFIAPI dwc3_free_buf(void *buffer)
+static efi_status dwc3_free_buf(void *buffer)
 {
 	(void)buffer;
 	return EFI_SUCCESS;
@@ -479,7 +479,7 @@ static efi_status dwc3_abort(uint8_t endpoint)
 	return EFI_SUCCESS;
 }
 
-static efi_status EFIAPI dwc3_stall(uint8_t endpoint, uint8_t state)
+static efi_status dwc3_stall(uint8_t endpoint, uint8_t state)
 {
 	unsigned ep = (endpoint == 0x01u) ? 2u : (endpoint == 0x81u) ? 3u : 0u;
 	if (ep != 0) {
@@ -488,7 +488,7 @@ static efi_status EFIAPI dwc3_stall(uint8_t endpoint, uint8_t state)
 	return EFI_SUCCESS;
 }
 
-static efi_status EFIAPI dwc3_handle_event(uint32_t *event, uint64_t *size, duet_usb_event_data *data)
+static efi_status dwc3_handle_event(uint32_t *event, uint64_t *size, duet_usb_event_data *data)
 {
 	uint32_t count, ev;
 
