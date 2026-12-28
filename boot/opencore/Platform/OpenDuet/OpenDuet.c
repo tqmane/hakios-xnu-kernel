@@ -436,6 +436,7 @@ static struct range ram[MAX_RANGES], reserved[MAX_RANGES];
 static unsigned ram_count, reserved_count;
 static int psci_hvc;
 static int hyp_watchdog;
+static int spmi_pmic_arb;
 static uint64_t usb_dwc3[4];            /* the USB controllers (snps,dwc3) the tree has on: their registers */
 static unsigned usb_dwc3_count;
 static uint64_t ufs_hc;                 /* the UFS host controller (qcom,ufshc, its first reg), not disabled */           /* the tree has Qualcomm's hypervisor watchdog (qcom,hh-watchdog, qcom,gh-watchdog) */
@@ -553,6 +554,9 @@ static void read_tree(const uint8_t *dtb)
 					if (bytes_same(value + at, "qcom,hh-watchdog", 17) ||
 					    bytes_same(value + at, "qcom,gh-watchdog", 17)) {
 						hyp_watchdog = 1;
+					}
+					if (bytes_same(value + at, "qcom,spmi-pmic-arb", 19)) {
+						spmi_pmic_arb = 1;
 					}
 				}
 			} else if (bytes_same(prop, "status", 7) && depth >= 0) {
@@ -1702,6 +1706,8 @@ static int guid_is(const efi_guid *a, const efi_guid *b)
 	return a && bytes_same(a, b, sizeof(*a));
 }
 
+#include "OpenDuetDwc3.inc"
+
 static efi_status bs_locate_protocol(const efi_guid *guid, void *registration, void **iface)
 {
 	(void)registration;
@@ -1711,6 +1717,14 @@ static efi_status bs_locate_protocol(const efi_guid *guid, void *registration, v
 	if (guid_is(guid, &gop_guid) && gop.mode != NULL) {
 		*iface = &gop;
 		return EFI_SUCCESS;
+	}
+	if (guid_is(guid, &hakios_usb_guid) && usb_dwc3_count > 0) {
+		volatile uint32_t *r = (volatile uint32_t *)(uintptr_t)usb_dwc3[0];
+		uint32_t kind = r[0xc120u / 4] >> 16;
+		if (kind == 0x5533 || kind == 0x3331 || kind == 0x3332) {
+			*iface = &dwc3_usb_proto;
+			return EFI_SUCCESS;
+		}
 	}
 	*iface = NULL;
 	return EFI_NOT_FOUND;
@@ -1938,6 +1952,55 @@ static efi_status conin_read_key_stroke(efi_simple_text_input *self, efi_input_k
 }
 
 /* --- the runtime services: reset, through PSCI --------------------------------------------------------------- */
+/* SM8350 (PMK8350 SID 0, SDAM 0x7100, restart@48): bits [7:1] = 2 asks ABL for fastboot. */
+static void sdam_set_bootloader_reason(void)
+{
+	volatile uint32_t *core = (volatile uint32_t *)(uintptr_t)0x0c440000ULL;
+	volatile uint32_t *cnfg = (volatile uint32_t *)(uintptr_t)0x0c40a000ULL;
+	volatile uint32_t *obs;
+	volatile uint32_t *chn;
+	uint32_t ver, nchan, apid = 0xffffffffu, st, before, wanted;
+
+	if (!spmi_pmic_arb) {
+		return;
+	}
+	ver = core[0];
+	if ((ver & 0xf0000000u) != 0x50000000u) {
+		return;
+	}
+	nchan = core[1] & 0x7ffu;
+	for (uint32_t i = 0; i < nchan; i++) {
+		if (((core[(0x900u + 4u * i) / 4] >> 8) & 0xfffu) == 0x071u) {
+			apid = i;
+			break;
+		}
+	}
+	if (apid == 0xffffffffu || (cnfg[(0x700u + 4u * apid) / 4] & 0x7u) != 0u) {
+		return;
+	}
+	obs = (volatile uint32_t *)(uintptr_t)(0x0e600000ULL + (uint64_t)apid * 0x80ULL);
+	obs[0] = (1u << 27) | (0x48u << 4);
+	for (unsigned k = 0; k < 100000u; k++) {
+		st = obs[2];
+		if (st & 1u) {
+			break;
+		}
+	}
+	if ((obs[2] & 0xfu) != 1u) {
+		return;
+	}
+	before = obs[6] & 0xffu;
+	wanted = (before & 1u) | (2u << 1);
+	chn = (volatile uint32_t *)(uintptr_t)(0x0c600000ULL + (uint64_t)apid * 0x10000ULL);
+	chn[4] = wanted;
+	chn[0] = (0x48u << 4);
+	for (unsigned k = 0; k < 100000u; k++) {
+		if (chn[2] & 1u) {
+			break;
+		}
+	}
+}
+
 static void rt_reset_system(int type, efi_status status, uint64_t size, const void *data)
 {
 	(void)status;
@@ -1945,15 +2008,22 @@ static void rt_reset_system(int type, efi_status status, uint64_t size, const vo
 	(void)data;
 	uint64_t fn = type == 2 ? 0x84000008 /* SYSTEM_OFF */ : 0x84000009 /* SYSTEM_RESET */;
 
+	/* Stop the hypervisor watchdog first so the screen hold cannot bite into crashdump (900E). */
+	if (hyp_watchdog) {
+		duet_smc(0x86000005, 2, 0, 0);
+	}
 	puts_(type == 2 ? "OpenDuet: power off asked\n" : "OpenDuet: reset asked\n");
 	if (uart == NULL && screen_ready) {
-		/* (no serial port: the screen, the loader's last lines on it, kept a minute to be read before it goes) */
+		/* (no serial port: hold the loader's last lines for 10 s before resetting) */
 		for (unsigned n = 0; n < 8; n++) {
 			stripe(n, 0xff00ff);
 		}
 		uint64_t freq = READ_SYSREG(CNTFRQ_EL0), from = READ_SYSREG(CNTVCT_EL0);
-		while (READ_SYSREG(CNTVCT_EL0) - from < 60 * freq) {
+		while (READ_SYSREG(CNTVCT_EL0) - from < 10 * freq) {
 		}
+	}
+	if (type != 2) {
+		sdam_set_bootloader_reason();
 	}
 	if (psci_hvc) {
 		duet_hvc(fn, 0, 0, 0);
@@ -2430,13 +2500,12 @@ static uint64_t load_pe(const uint8_t *file, uint32_t size)
  * controller and the kernel found a freed zone element changed ("element modified after free"). Halted (DCTL's
  * run/stop off, until DSTS says halted) and its event buffer taken from it; the stock UEFI does the same when its USB
  * driver starts. A controller that does not say it is a DWC3 is left alone. */
+#ifndef DWC3_GSNPSID
 #define DWC3_GSNPSID    0xc120
+#endif
 #define DWC3_GEVNTADRLO 0xc400
 #define DWC3_GEVNTADRHI 0xc404
 #define DWC3_GEVNTSIZ   0xc408
-#define DWC3_GCTL       0xc110
-#define DWC3_DCTL       0xc704
-#define DWC3_DSTS       0xc70c
 
 static void usb_stop(uint64_t base)
 {

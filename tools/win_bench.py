@@ -24,7 +24,7 @@ sys.path.insert(0, str(REPO / 'boot' / 'opencore'))
 from Library import OcBootImageLib, OcDuetLib  # noqa: E402
 
 PAYLOAD_BASE_LEMONADEP = 0x100000000
-FB_LEMONADEP = (0xE4D00000, 1440, 3216, 1440)
+FB_LEMONADEP = (0xE4D00000, 1080, 2400, 1080)
 FORBIDDEN_FB_VERBS = {'flash', 'flashall', 'erase', 'format', 'set_active', 'update'}
 
 
@@ -49,7 +49,7 @@ def run_adb(serial: str | None, args: list[str], timeout: int = 30) -> subproces
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=True)
 
 
-def verify_product(serial: str | None, expected: str = 'lemonadep') -> str:
+def verify_product(serial: str | None, expected: str = 'lahaina') -> str:
     r = run_fb(serial, ['getvar', 'product'], timeout=15, check=False)
     out = (r.stdout or '') + (r.stderr or '')
     m = re.search(r'(?m)^\s*(?:\(bootloader\)\s*)?product:\s*(\S+)\s*$', out)
@@ -145,9 +145,12 @@ def cmd_boot(args: argparse.Namespace) -> int:
         print(f'win_bench: rebooting {serial} to bootloader', flush=True)
         run_adb(serial, ['reboot', 'bootloader'], timeout=20)
         for _ in range(30):
-            r = run_fb(serial, ['getvar', 'product'], timeout=5, check=False)
-            if r.returncode == 0 and 'product:' in ((r.stdout or '') + (r.stderr or '')):
-                break
+            try:
+                r = run_fb(serial, ['getvar', 'product'], timeout=5, check=False)
+                if r.returncode == 0 and 'product:' in ((r.stdout or '') + (r.stderr or '')):
+                    break
+            except subprocess.TimeoutExpired:
+                pass
             time.sleep(1)
     product = verify_product(serial, args.expected_product)
     print(f'win_bench: verified fastboot device {serial} (product={product})', flush=True)
@@ -192,7 +195,7 @@ def main() -> int:
     p_boot = sub.add_parser('boot')
     add_pack_args(p_boot)
     p_boot.add_argument('--serial', default=None)
-    p_boot.add_argument('--expected-product', default='lemonadep')
+    p_boot.add_argument('--expected-product', default='lahaina')
     p_boot.add_argument('--reboot-bootloader', action='store_true')
     p_boot.add_argument('--dry-run', action='store_true')
     p_boot.add_argument('--serial-log', type=pathlib.Path, default=None)

@@ -48,7 +48,7 @@
 	};
 
 	boot {
-		fastboot-product = "lemonadep";
+		fastboot-product = "lahaina";
 		cpus = <8>;
 		bootargs = "launchd_unsecure_cache=1", "debug=0x8", "console_screen=1";
 	};
