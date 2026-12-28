@@ -830,9 +830,9 @@ class Inode:
     def decompress(self, hdr):
         magic, ctype, usize = struct.unpack_from("<IIQ", hdr, 0)
         attr = hdr[16:]
-        if ctype in (3, 9, 11):                 # the bytes are in the attribute itself
+        if ctype in (3, 9, 11, 13):             # the bytes are in the attribute itself
             return decmpfs_attr(ctype, attr, usize)
-        if ctype in (4, 10, 12):                # the bytes are in the resource fork
+        if ctype in (4, 10, 12, 14):            # the bytes are in the resource fork
             rsrc = self.vol.xattr_bytes(self.obj_id, RSRC_FORK_XATTR_NAME, self.xattrs)
             if rsrc is None:
                 raise ApfsError("inode %d: compression type %d but no resource fork"
@@ -852,6 +852,44 @@ def _inflate(buf, out_len):
     return zlib.decompress(buf)
 
 
+def _lzfse_decompress(buf, usize):
+    import ctypes
+    import ctypes.util
+    path = os.environ.get("LZFSE_LIB") or ctypes.util.find_library("lzfse")
+    if path:
+        lib = ctypes.CDLL(path)
+        lib.lzfse_decode_buffer.restype = ctypes.c_size_t
+        lib.lzfse_decode_buffer.argtypes = [
+            ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p
+        ]
+        out = ctypes.create_string_buffer(usize + 1)
+        n = lib.lzfse_decode_buffer(out, usize + 1, buf, len(buf), None)
+        if n != usize:
+            raise ApfsError("LZFSE gave %d bytes, expected %d" % (n, usize))
+        return out.raw[:usize]
+    import lzfse
+    return lzfse.decompress(buf)[:usize]
+
+
+def _lzbitmap_decompress(buf, usize):
+    import ctypes
+    import ctypes.util
+    path = os.environ.get("LZBITMAP_LIB") or ctypes.util.find_library("zbitmap")
+    if not path:
+        raise ApfsError("no LZBITMAP library (set LZBITMAP_LIB=PATH to libzbitmap.dll/.so)")
+    lib = ctypes.CDLL(path)
+    lib.zbm_decompress.restype = ctypes.c_int
+    lib.zbm_decompress.argtypes = [
+        ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)
+    ]
+    out = ctypes.create_string_buffer(max(usize, 1))
+    got = ctypes.c_size_t(0)
+    rc = lib.zbm_decompress(out, usize, buf, len(buf), ctypes.byref(got))
+    if rc != 0 or got.value != usize:
+        raise ApfsError("LZBITMAP decompress failed (rc=%d, got=%d, expected=%d)" % (rc, got.value, usize))
+    return out.raw[:usize]
+
+
 def decmpfs_attr(ctype, attr, usize):
     """
     The contents sit in the com.apple.decmpfs attribute itself, right after the header.
@@ -868,10 +906,13 @@ def decmpfs_attr(ctype, attr, usize):
     if ctype == 3:
         return _inflate(attr, usize)[:usize]
     if ctype == 11:
-        import lzfse
         if attr[:1] == b"\xff":
             return attr[1:1 + usize]
-        return lzfse.decompress(attr)[:usize]
+        return _lzfse_decompress(attr, usize)
+    if ctype == 13:
+        if attr[:1] == b"\xff":
+            return attr[1:1 + usize]
+        return _lzbitmap_decompress(attr, usize)
     raise ApfsError("compression type %d in the attribute is not supported" % ctype)
 
 
@@ -880,14 +921,31 @@ def decmpfs_rsrc(ctype, rsrc, usize):
     The contents are in the com.apple.ResourceFork attribute, cut into 64 KB pieces, each
     compressed on its own.
 
-    The fork is a real HFS-Plus resource fork: sixteen big-endian bytes giving the offset
-    and the length of the resource data and of the resource map.  At that data offset sits
-    a four-byte big-endian length, and the piece table starts right after it -- a
-    little-endian count, then an (offset, length) pair per piece, the offsets measured
-    from the start of the table.  The table is not at a fixed place: the data offset is
-    256 in every file here, so the table lands at 260, but it has to be read rather than
-    assumed.
+    For type 14 (LZBITMAP), the resource fork starts directly with (nblocks + 1) little-endian
+    uint32 offsets (matching linux-apfs-rw / unzbm.c). For types 4, 10 and 12 it is a real
+    HFS-Plus resource fork: sixteen big-endian bytes giving the offset and the length of the
+    resource data and of the resource map.
     """
+    want = (usize + DECMPFS_BLOCK_SIZE - 1) // DECMPFS_BLOCK_SIZE
+    if ctype == 14:
+        if (want + 1) * 4 > len(rsrc):
+            raise ApfsError("LZBITMAP resource fork block table too short (%d bytes for %d blocks)"
+                            % (len(rsrc), want))
+        out = bytearray()
+        for i in range(want):
+            off_from, off_to = struct.unpack_from("<II", rsrc, 4 * i)
+            n = min(DECMPFS_BLOCK_SIZE, usize - len(out))
+            if off_from > off_to or off_to > len(rsrc):
+                raise ApfsError("LZBITMAP block %d out of bounds (%d..%d in %d)"
+                                % (i, off_from, off_to, len(rsrc)))
+            piece = rsrc[off_from:off_to]
+            if len(piece) == n + 1 and piece[:1] == b"\xff":
+                out += piece[1:1 + n]
+            else:
+                out += _lzbitmap_decompress(piece, n)
+        if len(out) != usize:
+            raise ApfsError("decompressed %d bytes, the header says %d" % (len(out), usize))
+        return bytes(out)
     if len(rsrc) < 16:
         raise ApfsError("resource fork too short (%d bytes)" % len(rsrc))
     data_off, _map_off, _data_len, _map_len = struct.unpack_from(">IIII", rsrc, 0)
@@ -896,7 +954,6 @@ def decmpfs_rsrc(ctype, rsrc, usize):
         raise ApfsError("resource fork: data offset %d is past the end of the fork "
                         "(%d bytes)" % (data_off, len(rsrc)))
     nblocks = struct.unpack_from("<I", rsrc, base)[0]
-    want = (usize + DECMPFS_BLOCK_SIZE - 1) // DECMPFS_BLOCK_SIZE
     if nblocks != want:
         raise ApfsError("resource fork says %d pieces, %d bytes needs %d"
                         % (nblocks, usize, want))
@@ -910,9 +967,8 @@ def decmpfs_rsrc(ctype, rsrc, usize):
         elif ctype == 10:
             out += piece[:n]
         elif ctype == 12:
-            import lzfse
             out += (piece[1:1 + n] if piece[:1] == b"\xff"
-                    else lzfse.decompress(piece)[:n])
+                    else _lzfse_decompress(piece, n))
         else:
             raise ApfsError("compression type %d in the resource fork is not supported"
                             % ctype)

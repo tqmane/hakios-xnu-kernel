@@ -250,6 +250,7 @@ jobs:
           cmake --build /tmp/lzfse-build
           cp /tmp/lzfse-build/lzfse.exe out-win/lzfse.exe
           cp /tmp/lzfse-build/liblzfse.dll out-win/liblzfse.dll
+          gcc -O2 -shared -static-libgcc -o out-win/libzbitmap.dll kernel/deps/build/lzbitmap/libzbitmap.c
           # Bundle any non-Windows MinGW runtime DLLs required by lzfse / pacstrip.exe.
           for bin in out-win/*.exe out-win/*.dll; do
             ldd "$bin" | awk '/\/mingw64\/bin\// {print $3}' | while read -r dll; do

@@ -12,6 +12,7 @@ import os
 import pathlib
 import plistlib
 import shutil
+import struct
 import subprocess
 import sys
 
@@ -61,6 +62,61 @@ def copy_if_exists(src: pathlib.Path, dst: pathlib.Path) -> bool:
     return True
 
 
+def set_cs_adhoc(path: pathlib.Path) -> bool:
+    """Ensure CS_ADHOC (0x2) is set in a Mach-O's LC_CODE_SIGNATURE CodeDirectory."""
+    data = bytearray(path.read_bytes())
+    if len(data) < 32 or struct.unpack_from('<I', data, 0)[0] != 0xfeedfacf:
+        return False
+    ncmds = struct.unpack_from('<I', data, 16)[0]
+    off = 32
+    sig_off = sig_size = 0
+    for _ in range(ncmds):
+        if off + 8 > len(data):
+            break
+        cmd, cmdsize = struct.unpack_from('<II', data, off)
+        if cmd == 0x1d and cmdsize >= 16:  # LC_CODE_SIGNATURE
+            sig_off, sig_size = struct.unpack_from('<II', data, off + 8)
+            break
+        off += cmdsize
+    if not sig_off or sig_off + 12 > len(data):
+        return False
+    sb_magic, _sb_len, sb_count = struct.unpack_from('>III', data, sig_off)
+    if sb_magic != 0xfade0cc0:  # CSMAGIC_EMBEDDED_SIGNATURE
+        return False
+    for i in range(sb_count):
+        idx_off = sig_off + 12 + i * 8
+        if idx_off + 8 > len(data):
+            break
+        _slot, blob_off = struct.unpack_from('>II', data, idx_off)
+        cd_off = sig_off + blob_off
+        if cd_off + 16 <= len(data) and struct.unpack_from('>I', data, cd_off)[0] == 0xfade0c02:
+            flags = struct.unpack_from('>I', data, cd_off + 12)[0]
+            if not (flags & 0x2):
+                struct.pack_into('>I', data, cd_off + 12, flags | 0x2)
+                path.write_bytes(data)
+            return True
+    return False
+
+
+def write_root_manifest(tree: pathlib.Path, manifest_path: pathlib.Path) -> None:
+    lines = []
+    for p in sorted(tree.rglob('*')):
+        rel = p.relative_to(tree).as_posix()
+        if p.is_symlink():
+            lines.append(f'120755\t0\t0\t{rel}\t{os.readlink(p)}')
+        elif p.is_dir():
+            lines.append(f'040755\t0\t0\t{rel}')
+        elif p.is_file():
+            is_exec = (
+                rel.startswith(('sbin/', 'bin/'))
+                or rel.endswith('.dylib')
+                or rel in ('lib/HakiosAudio.driver/HakiosAudio', 'lib/ArcturusEngine.bundle/ArcturusEngine')
+            )
+            mode = '100755' if is_exec else '100644'
+            lines.append(f'{mode}\t0\t0\t{rel}')
+    manifest_path.write_text('\n'.join(lines) + '\n', encoding='utf-8', newline='\n')
+
+
 def build_jobs(ios: pathlib.Path, jobs_dir: pathlib.Path, jobs: list[str], allow: list[str]) -> None:
     """Invoke userland/userland/mkjobs.py natively with Windows Python."""
     jobsrc = ios / 'jobsrc'
@@ -81,6 +137,8 @@ def build_jobs(ios: pathlib.Path, jobs_dir: pathlib.Path, jobs: list[str], allow
     shutil.copy2(US / 'launchd' / 'demo.plist', jobs_dir / 'demo.plist')
     env = os.environ.copy()
     env['ALLOW'] = ' '.join(['audio', 'bluetooth', 'locationd', *allow]).strip()
+    env['DARWIN_FW'] = str(ios).replace('\\', '/')
+    env['IOS'] = str(ios).replace('\\', '/')
     env['PYTHONUTF8'] = '1'
     subprocess.run([sys.executable, str(US / 'mkjobs.py'), '--rest', str(jobsrc / 'rootfs'),
                     str(jobs_dir), *jobs], cwd=str(US), env=env, check=True)
@@ -294,7 +352,21 @@ def main() -> int:
         build_jobs(ios, ios / 'jobs26', args.jobs or DEFAULT_JOBS, args.allow)
 
     if not args.skip_apfs:
-        cmd = [sys.executable, str(MKAPFS), '-o', str(out), '-z', *plain, f'hakios={tree}']
+        for rel in ('sbin/init',):
+            set_cs_adhoc(tree / rel)
+        for p in sorted((tree / 'bin').glob('*')):
+            if p.is_file():
+                set_cs_adhoc(p)
+        for p in sorted((tree / 'lib').glob('*.dylib')):
+            if p.is_file():
+                set_cs_adhoc(p)
+        for rel in ('lib/HakiosAudio.driver/HakiosAudio', 'lib/ArcturusEngine.bundle/ArcturusEngine'):
+            p = tree / rel
+            if p.is_file():
+                set_cs_adhoc(p)
+        manifest_path = ios / 'root26.manifest'
+        write_root_manifest(tree, manifest_path)
+        cmd = [sys.executable, str(MKAPFS), '-o', str(out), '-z', *plain, f'hakios={tree},manifest={manifest_path}']
         subprocess.run(cmd, check=True)
         print(f'win_root26: wrote {out} ({out.stat().st_size} bytes)')
     return 0

@@ -262,7 +262,7 @@ def selection(minimal):
             full = os.path.join(dp, fn)
             if os.path.islink(full) or not os.path.isfile(full) or fn.endswith(A2S):
                 continue
-            rel = full[len(ROOT) + 1:]
+            rel = full[len(ROOT) + 1:].replace('\\', '/')
             if rel.startswith(sel.STAGED_APPS):
                 rel = 'Applications/' + rel[len(sel.STAGED_APPS):]
             elif rel.startswith('private/var/'):
@@ -279,7 +279,7 @@ def selection(minimal):
                 full = os.path.join(dp, fn)
                 if os.path.islink(full) or not os.path.isfile(full) or fn.endswith(A2S):
                     continue
-                rel = full[len(base) + 1:]
+                rel = full[len(base) + 1:].replace('\\', '/')
                 if not rel.startswith(skip):
                     chosen.append((prefix + rel, full))
     return chosen
@@ -303,7 +303,7 @@ def english_lprojs():
             full = os.path.join(dp, name)
             if os.path.islink(full):
                 continue
-            rel = full[len(ROOT) + 1:]
+            rel = full[len(ROOT) + 1:].replace('\\', '/')
             if rel.startswith('private/var/staged_system_apps/'):
                 rel = 'Applications/' + rel[len('private/var/staged_system_apps/'):]
             elif rel.startswith('private/var/'):
@@ -333,7 +333,7 @@ def links(minimal):
         for name in dn + fns:
             full = os.path.join(dp, name)
             if os.path.islink(full):
-                rel = full[len(ROOT) + 1:]
+                rel = full[len(ROOT) + 1:].replace('\\', '/')
                 if minimal and '/' in rel and not rel.startswith(('usr/lib/', 'System/Library/Frameworks/')):
                     continue
                 out.append((rel, device_target(os.readlink(full))))
@@ -555,6 +555,115 @@ def write_job_cache(jobs):
     print(f'mkimage26: launchd job cache with {len(daemons)} jobs')
 
 
+def set_cs_adhoc(path):
+    """Ensure CS_ADHOC (0x2) is set in a Mach-O's LC_CODE_SIGNATURE CodeDirectory."""
+    with open(path, 'rb') as f:
+        data = bytearray(f.read())
+    if len(data) < 32 or struct.unpack_from('<I', data, 0)[0] != 0xfeedfacf:
+        return False
+    ncmds = struct.unpack_from('<I', data, 16)[0]
+    off = 32
+    sig_off = 0
+    for _ in range(ncmds):
+        if off + 8 > len(data):
+            break
+        cmd, cmdsize = struct.unpack_from('<II', data, off)
+        if cmd == 0x1d and cmdsize >= 16:
+            sig_off = struct.unpack_from('<II', data, off + 8)[0]
+            break
+        off += cmdsize
+    if not sig_off or sig_off + 12 > len(data):
+        return False
+    sb_magic, _sb_len, sb_count = struct.unpack_from('>III', data, sig_off)
+    if sb_magic != 0xfade0cc0:
+        return False
+    for i in range(sb_count):
+        idx_off = sig_off + 12 + i * 8
+        if idx_off + 8 > len(data):
+            break
+        _slot, blob_off = struct.unpack_from('>II', data, idx_off)
+        cd_off = sig_off + blob_off
+        if cd_off + 16 <= len(data) and struct.unpack_from('>I', data, cd_off)[0] == 0xfade0c02:
+            flags = struct.unpack_from('>I', data, cd_off + 12)[0]
+            if not (flags & 0x2):
+                struct.pack_into('>I', data, cd_off + 12, flags | 0x2)
+                with open(path, 'wb') as f:
+                    f.write(data)
+            return True
+    return False
+
+
+def looks_executable(path):
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(4)
+    except OSError:
+        return False
+    if len(head) < 2:
+        return False
+    if head[:2] == b'#!':
+        return True
+    if len(head) < 4:
+        return False
+    le = struct.unpack('<I', head)[0]
+    be = struct.unpack('>I', head)[0]
+    return le == 0xfeedfacf or be in (0xcafebabe, 0xcafebabf)
+
+
+def build_system_manifest(out_path):
+    """Build a manifest for mkapfs.py from win_unpack.py manifests when present."""
+    entries = {}
+    sources = (
+        ('rootfs.manifest', '', 'private/var/staged_system_apps/'),
+        ('cryptex_os.manifest', 'System/Cryptexes/OS/', None),
+        ('cryptex_app.manifest', 'System/Cryptexes/App/', None),
+    )
+    for fname, prefix, staged in sources:
+        mpath = os.path.join(I, fname)
+        if not os.path.isfile(mpath):
+            continue
+        with open(mpath, 'r', encoding='utf-8', errors='surrogateescape') as f:
+            for line in f:
+                parts = line.rstrip('\n').split('\t')
+                if len(parts) < 4:
+                    continue
+                mode, uid, gid, rel = parts[0], parts[1], parts[2], parts[3].replace('\\', '/')
+                if staged and rel.startswith(staged):
+                    rel = 'Applications/' + rel[len(staged):]
+                entries[prefix + rel] = (mode, uid, gid)
+    lines = []
+    for dp, dn, fns in os.walk(WORK):
+        dn.sort()
+        fns.sort()
+        for name in dn + fns:
+            full = os.path.join(dp, name)
+            rel = os.path.relpath(full, WORK).replace('\\', '/')
+            if rel == '.':
+                continue
+            if os.path.islink(full):
+                mode, uid, gid = entries.get(rel, ('120755', '0', '0'))
+                if not mode.startswith('12'):
+                    mode = '120755'
+                lines.append(f'{mode}\t{uid}\t{gid}\t{rel}\t{os.readlink(full)}')
+            elif os.path.isdir(full):
+                mode, uid, gid = entries.get(rel, ('040755', '0', '0'))
+                if not mode.startswith(('04', '4')):
+                    mode = '040755'
+                lines.append(f'{mode}\t{uid}\t{gid}\t{rel}')
+            elif os.path.isfile(full):
+                if rel in ('sbin/launchd', 'sbin/launchd.darwin'):
+                    mode, uid, gid = '100755', '0', '0'
+                elif rel in entries:
+                    mode, uid, gid = entries[rel]
+                else:
+                    mode = '100755' if looks_executable(full) else '100644'
+                    uid, gid = '0', '0'
+                lines.append(f'{mode}\t{uid}\t{gid}\t{rel}')
+    with open(out_path, 'w', encoding='utf-8', newline='\n') as f:
+        f.write('\n'.join(lines) + '\n')
+    print(f'mkimage26: wrote {out_path} ({len(lines)} manifest entries)')
+
+
 def main():
     global PRUNE, METAL
     minimal = '--min' in sys.argv
@@ -590,6 +699,7 @@ def main():
     # launchd: ours first (stage0), Apple's as launchd.darwin
     os.replace(os.path.join(WORK, 'sbin/launchd'), os.path.join(WORK, 'sbin/launchd.darwin'))
     shutil.copy2(STAGE0, os.path.join(WORK, 'sbin/launchd'))
+    set_cs_adhoc(os.path.join(WORK, 'sbin/launchd'))
     for rel, target in links(minimal):
         dst = os.path.join(WORK, rel)
         # (a link an earlier build left with the host's path in it is made again)
@@ -676,7 +786,12 @@ def main():
             print(f'mkimage26: SAPD_DIR={sapd_dir} has no sapd-ios/sap-cache; sapd left out', file=sys.stderr)
     print(f'mkimage26: {len(chosen)} files ({stripped} arm64e Mach-Os rewritten by pacstrip), {lprojs} empty English '
           f'.lproj directories, cache from {CACHE}')
-    subprocess.run([sys.executable, APFS, '-z', '-o', out[0], 'System=' + WORK], check=True)
+    spec = 'System=' + WORK
+    if os.path.isfile(os.path.join(I, 'rootfs.manifest')):
+        work_manifest = WORK + '.manifest'
+        build_system_manifest(work_manifest)
+        spec += ',manifest=' + work_manifest
+    subprocess.run([sys.executable, APFS, '-z', '-o', out[0], spec], check=True)
     if os.path.getsize(out[0]) > 0xffffffff:
         if not METAL:
             raise SystemExit('System image exceeds fastboot\'s 4 GiB - 1 download limit')
