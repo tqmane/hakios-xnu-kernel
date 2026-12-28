@@ -24,9 +24,9 @@ jobs:
 
       - name: Install host tools
         run: |
-          brew install ldid openssl@3 python@3.12 autoconf automake libtool gawk || true
+          brew install ldid openssl@3 python@3.12 autoconf automake libtool gawk meson ninja bison flex llvm coreutils || true
           which python3.12 || which python3
-          which ldid
+          which ldid meson ninja
           which autoreconf automake gawk
 
       - name: Build XNU kernel (TOOLCHAIN=apple, native ld64, plain arm64)
@@ -108,6 +108,7 @@ jobs:
 
       - name: Build ArcturusEngine.bundle (optional Phase 4)
         if: ${{ github.event.inputs.build_arcturus == 'true' }}
+        continue-on-error: true
         env:
           BUILD: 24B119
         run: |
@@ -116,10 +117,12 @@ jobs:
           export DARWIN_SDK="$(/usr/bin/xcrun --sdk iphoneos --show-sdk-path)"
           export DARWIN_LD="$(/usr/bin/xcrun --sdk iphoneos --find ld)"
           export LDID="$(command -v ldid)"
-          export PATH="$(cd .. && pwd)/xnu-12377-hakios-deps/host/bin:$PATH"
+          export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$(brew --prefix llvm)/bin:$(cd .. && pwd)/xnu-12377-hakios-deps/host/bin:$PATH"
           darwin/userland/arcturus.sh
-          "$LDID" -S "$OBJ/ArcturusEngine"
-          cp "$OBJ/ArcturusEngine" out-macos/obj/
+          if [ -f "$OBJ/ArcturusEngine" ]; then
+            "$LDID" -S "$OBJ/ArcturusEngine"
+            cp "$OBJ/ArcturusEngine" out-macos/obj/
+          fi
 
       - name: Pack macOS artifact
         run: tar -C out-macos -czf lemonadep-macos.tar.gz .
