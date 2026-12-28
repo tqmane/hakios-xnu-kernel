@@ -31,8 +31,9 @@
 		contacts = <10>;
 		coordinates = <1440 3216>;
 		analog-supply = "ldoc3";
-		analog-millivolts = <2811>;
+		analog-millivolts = <3008>;
 		analog-enable = <31>;
+		io-supply = "ldoc8";
 		io-enable = <197>;
 	};
 

@@ -130,9 +130,12 @@ static void
 show_pin(unsigned pin, const char *what)
 {
 	uint32_t cfg = rd(GPIO_CFG(pin)), io = rd(GPIO_IO(pin));
+	const char *egpio = (cfg & CFG_EGPIO_PRESENT) ?
+	    ((cfg & CFG_EGPIO_ENABLE) ? " (egpio tlmm)" : " (egpio island)") : "";
 
-	say("synaptics_tcm: gpio%u (%s): function %u, pull %u, %u mA, %s, reads %u\n", pin, what, (cfg >> 2) & 15, cfg & 3,
-	    (((cfg >> 6) & 7) + 1) * 2, (cfg & CFG_OUTPUT) ? (io & 2 ? "drives high" : "drives low") : "input", io & 1);
+	say("synaptics_tcm: gpio%u (%s): function %u, pull %u, %u mA, %s, reads %u%s\n", pin, what, (cfg >> 2) & 15, cfg & 3,
+	    (((cfg >> 6) & 7) + 1) * 2, (cfg & CFG_OUTPUT) ? (io & 2 ? "drives high" : "drives low") : "input", io & 1,
+	    egpio);
 }
 
 static void
@@ -573,7 +576,7 @@ tcm_parse_touch_report(const uint8_t *payload, uint32_t payload_len, struct tcm_
 			if (!tcm_get_bits(payload, payload_len, offset, bits, &data)) {
 				return false;
 			}
-			active_count = data;
+			active_count = data > contacts ? contacts : data;
 			has_active_count = true;
 			offset += bits;
 			if (active_count == 0) {
@@ -824,6 +827,18 @@ bring_up(void)
 	}
 	say("synaptics_tcm: step 3: release reset after %u ms, wait %u ms\n", RESET_LOW_MS, RESET_WAIT_MS);
 	reset_pulse();
+	if (trace) {
+		show_pin(PIN_SDA, "I2C data after power");
+		show_pin(PIN_SCL, "I2C clock after power");
+		show_pin(PIN_INT, "interrupt after power");
+		show_pin(PIN_RESET, "reset after power");
+		if (HAS_IOVDD) {
+			show_pin(PIN_IOVDD, "1.8 V I/O supply switch after power");
+		}
+		if (HAS_AVDD) {
+			show_pin(PIN_AVDD, "analog supply switch after power");
+		}
+	}
 	if (steps < 4) {
 		return STEPS_MADE;
 	}
