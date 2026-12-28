@@ -1,0 +1,55 @@
+/dts-v1/;
+
+// OnePlus 9 Pro (LE2120 / lemonadep, SM8350, 12 GiB RAM).
+// RAM-only bring-up package (Zero-Flash): starts with no features enabled and
+// software backlight; features are added one by one after live verification.
+/ {
+	name = "lemonadep";
+	description = "OnePlus 9 Pro (LE2120, 12GB)";
+	soc = "sm8350";
+
+	features = <>;
+
+	// Panel: qcom,mdss_dsi_samsung_amb670yf01_dsc_cmd (1440x3216 DSC command mode).
+	// Kept as "soft" for initial bring-up; DCS values from the live FDT are below:
+	//   panel-mode = "command";
+	//   min = <1>;
+	//   max = <4095>;
+	//   restore = <400>;
+	//   bytes = <2>;
+	//   byte-order = "lsb-first"; // confirm inverted-dbv before enabling dcs
+	backlight {
+		type = "soft";
+	};
+
+	buttons {
+		pon = <0x013>;                   // PMK8350 pon_hlos@1300
+		pon-name = "the PMK8350's power-on block";
+		volume-up = <0x18d>;             // PM8350 GPIO6 (verify polarity on hardware)
+		volume-up-name = "GPIO6 of the PM8350";
+	};
+
+	rtc {
+		peripheral = <0x061>;            // PMK8350 rtc@6100
+		name = "the PMK8350's RTC";
+	};
+
+	screen {
+		statusbar-leading-shift = <24>;
+		flip-region = <0x2300000>;       // splash_region size (0xe4d00000..0xe7000000)
+	};
+
+	// Note: 0xef000000..0xffbfffff is reserved on LE2120, so the default PAYLOAD_BASE
+	// (0xF0000000) cannot be used. Build loader.efi and OpenDuet config with
+	// PAYLOAD_BASE=0x100000000ULL, giving a contiguous window 0x104000000..0x370000000
+	// (~9.69 GiB) inside the 12 GiB DRAM map.
+	loader {
+		fb-base = <0xe4d00000>;          // live FDT splash_region / Mu-Silicium Display Reserved
+	};
+
+	boot {
+		fastboot-product = "lemonadep";
+		cpus = <8>;
+		bootargs = "launchd_unsecure_cache=1", "debug=0x8", "console_screen=1";
+	};
+};

@@ -2,6 +2,7 @@
 /* ------------------------------------------------------------------------ */
 /* Log persistence: raw write to a GPT partition (phone only)               */
 
+#ifndef ZERO_FLASH_NO_LOGDUMP
 static efi_block_io *
 find_log_partition(void)
 {
@@ -36,6 +37,7 @@ find_log_partition(void)
 	BS->free_pool(handles);
 	return NULL;
 }
+#endif
 
 /*
  * The "staged" buffer holds the loader log followed by the kernel log of the
@@ -106,6 +108,18 @@ static void hc_take_back(const char *when);
 static void
 write_logs(const char *klog, uint64_t klog_len)
 {
+#ifdef ZERO_FLASH_NO_LOGDUMP
+	compose_logs(klog, klog_len);
+	print("log: Zero-Flash build (ZERO_FLASH_NO_LOGDUMP): logdump partition is never written\n");
+	if (klog != NULL) {
+		print("\n== KERNEL LOG ==\n");
+		for (uint64_t i = 0; i < klog_len && i < sizeof(out_buf); i++) {
+			put_char(klog[i]);
+		}
+		print("\n== END OF LOG ==\n");
+	}
+	return;
+#else
 	efi_block_io *bio = find_log_partition();
 
 
@@ -168,6 +182,7 @@ write_logs(const char *klog, uint64_t klog_len)
 	print("log: %d bytes written to logdump (%x), flushed (%x), read back %s (%x)\n", len, ws, fs,
 	    EFI_ERROR(ws) ? "not tried" : EFI_ERROR(fs) ? "not tried: the flush FAILED" : same ? "the same" : "DIFFERENT", rs);
 	compose_logs(klog, klog_len);
+#endif
 }
 
 static void

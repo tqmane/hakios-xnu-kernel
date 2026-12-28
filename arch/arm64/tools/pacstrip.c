@@ -39,6 +39,29 @@
  * per image. Data words inside code sections that happen to match are rewritten too (upper bound).
  */
 #define _GNU_SOURCE /* copy_file_range */
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <io.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#define open  _open
+#define close _close
+#define read  _read
+#define write _write
+#define stat  _stat64
+#define fstat _fstat64
+#define off_t __int64
+#define ssize_t ptrdiff_t
+#ifndef O_BINARY
+#define O_BINARY _O_BINARY
+#endif
+#else
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -48,6 +71,8 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#define O_BINARY 0
+#endif
 
 #define S_ATTR_PURE_INSTRUCTIONS 0x80000000u
 #define S_ATTR_SOME_INSTRUCTIONS 0x00000400u
@@ -385,22 +410,22 @@ copy_file(const char *in, const char *out)
 	int fi, fo;
 	off_t left_bytes;
 
-	fi = open(in, O_RDONLY);
+	fi = open(in, O_RDONLY | O_BINARY);
 	if (fi < 0 || fstat(fi, &si) != 0)
 		die("open", in);
 	if (stat(out, &so) == 0 && so.st_dev == si.st_dev && so.st_ino == si.st_ino) {
 		errno = EINVAL;
 		die("output is the input file", out);
 	}
-	fo = open(out, O_WRONLY | O_CREAT | O_TRUNC, (si.st_mode & 0777) | 0200);     /* (rewritten in place below) */
+	fo = open(out, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, (si.st_mode & 0777) | 0200);     /* (rewritten in place below) */
 	if (fo < 0)
 		die("create", out);
 	left_bytes = si.st_size;
 	while (left_bytes > 0) {
 		ssize_t n;
 
-#if defined(__APPLE__)
-		/* macOS has no copy_file_range; use the portable read/write path below. */
+#if defined(__APPLE__) || defined(_WIN32)
+		/* macOS and Windows have no copy_file_range; use the portable read/write path below. */
 		errno = ENOSYS;
 		n = -1;
 #else
@@ -430,6 +455,33 @@ copy_file(const char *in, const char *out)
 static uint8_t *
 map_file(const char *path, int rw, uint64_t *size)
 {
+#ifdef _WIN32
+	HANDLE hfile = CreateFileA(path, rw ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ,
+	    FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	LARGE_INTEGER li;
+	HANDLE hmap;
+	void *p;
+
+	if (hfile == INVALID_HANDLE_VALUE || !GetFileSizeEx(hfile, &li)) {
+		if (hfile != INVALID_HANDLE_VALUE)
+			CloseHandle(hfile);
+		die("open", path);
+	}
+	*size = (uint64_t)li.QuadPart;
+	if (li.QuadPart == 0) {
+		CloseHandle(hfile);
+		return NULL;
+	}
+	hmap = CreateFileMappingA(hfile, NULL, rw ? PAGE_READWRITE : PAGE_READONLY, 0, 0, NULL);
+	CloseHandle(hfile);
+	if (!hmap)
+		die("CreateFileMapping", path);
+	p = MapViewOfFile(hmap, rw ? FILE_MAP_ALL_ACCESS : FILE_MAP_READ, 0, 0, 0);
+	CloseHandle(hmap);
+	if (!p)
+		die("MapViewOfFile", path);
+	return p;
+#else
 	struct stat st;
 	int fd = open(path, rw ? O_RDWR : O_RDONLY);
 	void *p;
@@ -446,6 +498,7 @@ map_file(const char *path, int rw, uint64_t *size)
 		die("mmap", path);
 	close(fd);
 	return p;
+#endif
 }
 
 static void
@@ -453,9 +506,15 @@ unmap_file(uint8_t *p, uint64_t size)
 {
 	if (!p)
 		return;
+#ifdef _WIN32
+	if (dowrite && !FlushViewOfFile(p, (SIZE_T)size))
+		die("FlushViewOfFile", NULL);
+	UnmapViewOfFile(p);
+#else
 	if (dowrite && msync(p, size, MS_SYNC) != 0)
 		die("msync", NULL);
 	munmap(p, size);
+#endif
 }
 
 static uint32_t
@@ -668,12 +727,17 @@ do_cache(int census, const char *outdir, int nfiles, char **files)
 	dowrite = !census;
 	for (int i = 0; i < nfiles; i++) {
 		const char *src = files[i], *bn = strrchr(src, '/');
+#ifdef _WIN32
+		const char *bn_bs = strrchr(src, '\\');
+		if (bn_bs && (!bn || bn_bs > bn))
+			bn = bn_bs;
+#endif
 		char *dst;
 		uint8_t hdr[16] = { 0 };
 		int fd;
 
 		bn = bn ? bn + 1 : src;
-		fd = open(src, O_RDONLY);
+		fd = open(src, O_RDONLY | O_BINARY);
 		if (fd < 0)
 			die("open", src);
 		if (read(fd, hdr, sizeof(hdr)) < 0)
@@ -1107,7 +1171,7 @@ main(int argc, char **argv)
 		return do_macho(0, argv[2], argv[3]);
 	if (argc >= 3 && strcmp(argv[1], "census") == 0) {
 		uint8_t hdr[8] = { 0 };
-		int fd = open(argv[2], O_RDONLY);
+		int fd = open(argv[2], O_RDONLY | O_BINARY);
 
 		if (fd < 0 || read(fd, hdr, sizeof(hdr)) < 0)
 			die("open", argv[2]);

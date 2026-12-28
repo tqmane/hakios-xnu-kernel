@@ -1218,7 +1218,9 @@ static efi_status bs_exit_boot_services(efi_handle image, uint64_t key)
 #define UFS_PRD_MAX     (256u << 10)
 #define UFS_BOUNCE      (4u << 20)
 #define UFS_UNITS       8
-#define UFS_WRITES      1
+#ifndef UFS_WRITES
+#define UFS_WRITES      0
+#endif
 
 enum { UFS_NONE, UFS_IN, UFS_OUT };
 

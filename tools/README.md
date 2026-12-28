@@ -37,6 +37,8 @@ first lines; `make` lists the common ones.
 | `qemu/` | Helpers for a kernel in QEMU: `screendump.sh` (a picture of its screen), `touch.py` (a touch through QMP). |
 | `qemu-init/` | The program that is `/sbin/launchd` of `qemu-root.sh`'s root: says what the kernel says of itself, then a shell whose commands try the rest of the kernel. |
 | `sapd/` | The App Store's SAP (Mescal) signer for the phone: the service's source and `build-ios.sh`, which cross-builds it on Linux with ipatool's engine and Unicorn and gathers the Apple files it reads. [sapd/README.md](sapd/README.md) |
+| `win_bench.py` | Native Windows Python wrapper for Zero-Flash RAM boot (`fastboot boot`), OpenDuet/loader packaging, and `pyserial` USB serial log capture with automatic return timer. |
+| `win_root26.py` | Native Windows Python builder for the Darwin 27 root overlay (`root26-darwin.apfs`) and launchd jobs without WSL or shell scripts. |
 
 The tools need Python 3.12 or newer and git, nothing else. They are tested in `workbench/`
 (`boards_test.py`, `device_test.py`, `bootargs_test.py`, `tools_test.py`), in small repositories of

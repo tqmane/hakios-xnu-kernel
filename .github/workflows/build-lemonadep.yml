@@ -1,0 +1,249 @@
+name: build-lemonadep
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_arcturus:
+        description: 'Build ArcturusEngine.bundle (Mesa cross-build, slower; for Step 6 Metal)'
+        required: false
+        type: boolean
+        default: false
+  push:
+    branches:
+      - lemonadep
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install host tools
+        run: |
+          brew install ldid openssl@3 python@3.12 || true
+          which python3.12 || which python3
+          which ldid
+
+      - name: Build XNU kernel (TOOLCHAIN=apple, native ld64, plain arm64)
+        env:
+          TOOLCHAIN: apple
+          KERNEL_CONFIG: DEVELOPMENT
+          MACHINE_CONFIG: BCM2837
+          XNU_ARCH: arm64
+        run: |
+          kernel/build.sh
+          KOBJ="$(cd .. && pwd)/xnu-12377-hakios/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837"
+          if [ ! -f "$KOBJ" ]; then
+            KOBJ="$(cd .. && pwd)/xnu-12377-hakios/BUILD/obj/mach.development.bcm2837"
+          fi
+          test -f "$KOBJ"
+          mkdir -p out-macos
+          cp "$KOBJ" out-macos/mach.development.bcm2837
+          ls -lh out-macos/mach.development.bcm2837
+
+      - name: Build Darwin 27 (24B119) injected libraries and userland helpers
+        env:
+          BUILD: 24B119
+        run: |
+          set -eo pipefail
+          IOS_DIR="$(cd .. && pwd)/ios27"
+          OBJ_DIR="$IOS_DIR/obj"
+          mkdir -p "$OBJ_DIR" out-macos/obj
+          export IOS="$IOS_DIR" OBJ="$OBJ_DIR"
+          export DARWIN_SDK="$(/usr/bin/xcrun --sdk iphoneos --show-sdk-path)"
+          export DARWIN_LD="$(/usr/bin/xcrun --sdk iphoneos --find ld)"
+          export LDID="$(command -v ldid)"
+          darwin/userland/inj26.sh
+          source darwin/userland/env.sh
+          CC="xnu-clang -arch arm64 -Os -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra"
+          LD="-Wl,-e,_start -Wl,-pagezero_size,0x100000000"
+          $CC -Ilib/libmini -c lib/libmini/mini.c -o "$OBJ_DIR/mini.o"
+          $CC -c lib/libmini/start.S -o "$OBJ_DIR/start.o"
+          for prog in init stage0 child var_store to_bench; do
+            $CC -Ilib/libmini $LD -o "$OBJ_DIR/$prog" "init/$prog.c" "$OBJ_DIR/mini.o" "$OBJ_DIR/start.o"
+          done
+          $DYN -fobjc-arc -framework Foundation -framework SystemConfiguration -framework Network -o "$OBJ_DIR/net_test" "$US/src/net_test.m"
+          pac_strip "$OBJ_DIR/net_test"
+          $DYN -o "$OBJ_DIR/rwtouch" "$US/src/rwtouch.c"
+          pac_strip "$OBJ_DIR/rwtouch"
+          $DYN -o "$OBJ_DIR/apfsrw_test" "$US/src/apfsrw_test.c"
+          pac_strip "$OBJ_DIR/apfsrw_test"
+          $DYN -fobjc-arc -framework Foundation -o "$OBJ_DIR/xtra_fetch" darwin/userland/xtra_fetch.m
+          pac_strip "$OBJ_DIR/xtra_fetch"
+          $DYN -Wall -Wextra -framework CoreFoundation -framework IOKit -o "$OBJ_DIR/pm_test" darwin/userland/pm_test.c
+          pac_strip "$OBJ_DIR/pm_test"
+          $DYN -lobjc -o "$OBJ_DIR/cpu_test" darwin/userland/cpu_test.c
+          pac_strip "$OBJ_DIR/cpu_test"
+          $DYN -framework CoreFoundation -lobjc -o "$OBJ_DIR/torch_test" darwin/userland/torch_test.c
+          pac_strip "$OBJ_DIR/torch_test"
+          $DYN -framework CoreFoundation -framework Foundation -framework AVFAudio -lobjc -o "$OBJ_DIR/record_test" components/audio/record_test.c
+          pac_strip "$OBJ_DIR/record_test"
+          "$LDID" -Cadhoc -Scomponents/audio/record_test.entitlements "$OBJ_DIR/record_test"
+          $DYN -framework CoreFoundation -framework SystemConfiguration -o "$OBJ_DIR/devname_test" darwin/userland/devname_test.c
+          pac_strip "$OBJ_DIR/devname_test"
+          "$LDID" -Cadhoc -Sdarwin/userland/devname_test.entitlements "$OBJ_DIR/devname_test"
+          $DYN -fobjc-arc -framework Foundation -framework CoreBluetooth -o "$OBJ_DIR/blue_test" darwin/userland/blue_test.m
+          pac_strip "$OBJ_DIR/blue_test"
+          "$LDID" -Cadhoc -Sdarwin/userland/blue_test.entitlements "$OBJ_DIR/blue_test"
+          $DYN -fobjc-arc -framework Foundation -o "$OBJ_DIR/oslog" darwin/userland/oslog/oslog.m
+          pac_strip "$OBJ_DIR/oslog"
+          "$LDID" -Cadhoc -Sdarwin/userland/oslog/oslog.entitlements "$OBJ_DIR/oslog"
+          for f in "$OBJ_DIR"/init "$OBJ_DIR"/stage0 "$OBJ_DIR"/child "$OBJ_DIR"/var_store "$OBJ_DIR"/to_bench \
+                   "$OBJ_DIR"/net_test "$OBJ_DIR"/rwtouch "$OBJ_DIR"/apfsrw_test "$OBJ_DIR"/xtra_fetch \
+                   "$OBJ_DIR"/pm_test "$OBJ_DIR"/cpu_test "$OBJ_DIR"/torch_test "$OBJ_DIR"/*.dylib "$OBJ_DIR"/HakiosAudio; do
+            if [ -f "$f" ]; then
+              "$LDID" -Cadhoc -S "$f"
+            fi
+          done
+          cp "$OBJ_DIR"/*.dylib "$OBJ_DIR"/HakiosAudio "$OBJ_DIR"/init "$OBJ_DIR"/stage0 "$OBJ_DIR"/child \
+             "$OBJ_DIR"/var_store "$OBJ_DIR"/to_bench "$OBJ_DIR"/net_test "$OBJ_DIR"/rwtouch "$OBJ_DIR"/apfsrw_test \
+             "$OBJ_DIR"/xtra_fetch "$OBJ_DIR"/pm_test "$OBJ_DIR"/cpu_test "$OBJ_DIR"/torch_test \
+             "$OBJ_DIR"/record_test "$OBJ_DIR"/devname_test "$OBJ_DIR"/blue_test "$OBJ_DIR"/oslog out-macos/obj/
+
+      - name: Build ArcturusEngine.bundle (optional Phase 4)
+        if: ${{ github.event.inputs.build_arcturus == 'true' }}
+        env:
+          BUILD: 24B119
+        run: |
+          IOS_DIR="$(cd .. && pwd)/ios27"
+          export IOS="$IOS_DIR" OBJ="$IOS_DIR/obj"
+          export DARWIN_SDK="$(/usr/bin/xcrun --sdk iphoneos --show-sdk-path)"
+          export DARWIN_LD="$(/usr/bin/xcrun --sdk iphoneos --find ld)"
+          export LDID="$(command -v ldid)"
+          darwin/userland/arcturus.sh
+          "$LDID" -Cadhoc -S "$OBJ/ArcturusEngine"
+          cp "$OBJ/ArcturusEngine" out-macos/obj/
+
+      - name: Pack macOS artifact
+        run: tar -C out-macos -czf lemonadep-macos.tar.gz .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lemonadep-macos
+          path: lemonadep-macos.tar.gz
+          retention-days: 14
+
+  build-linux-verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install tools
+        run: |
+          for attempt in 1 2 3; do
+            if sudo timeout 240 apt-get update -q &&
+               sudo timeout 240 apt-get install -y -q gcc-aarch64-linux-gnu qemu-user shellcheck clang lld llvm zlib1g-dev libssl-dev \
+                   qemu-system-arm qemu-efi-aarch64; then
+              exit 0
+            fi
+            sleep $((attempt * 30))
+          done
+          exit 1
+
+      - name: make check
+        run: make check
+
+      - name: kernel/verify.sh
+        run: kernel/verify.sh
+
+      - name: kernel/syntax-check.sh
+        run: kernel/syntax-check.sh
+
+      - name: Build loader-lemonadep.efi, loader-qemu.efi, and OpenDuet.bin
+        run: |
+          mkdir -p out-linux/lemonadep out-linux/qemu
+          LOADER_CFLAGS="-DPAYLOAD_BASE=0x100000000ULL -DZERO_FLASH_NO_LOGDUMP" LOADER_OUT=out-linux/lemonadep arch/arm64/boot/build.sh
+          mv out-linux/lemonadep/loader.efi out-linux/loader-lemonadep.efi
+          LOADER_OUT=out-linux/qemu arch/arm64/boot/build.sh
+          mv out-linux/qemu/loader.efi out-linux/loader-qemu.efi
+          python3 -c "import sys; from pathlib import Path; sys.path.insert(0, 'boot/opencore'); from Library import OcDuetLib; OcDuetLib.build(Path('out-linux/OpenDuet.bin'))"
+          ls -lh out-linux/loader-lemonadep.efi out-linux/loader-qemu.efi out-linux/OpenDuet.bin
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lemonadep-loader
+          path: |
+            out-linux/loader-lemonadep.efi
+            out-linux/loader-qemu.efi
+            out-linux/OpenDuet.bin
+          retention-days: 14
+
+  build-qemu-verify:
+    needs: [build-macos, build-linux-verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install QEMU
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q clang lld qemu-system-arm qemu-efi-aarch64
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: lemonadep-macos
+          path: art-macos
+
+      - name: Extract kernel and run make qemu (QEMU_MEMORY=10G)
+        env:
+          QEMU_MEMORY: 10G
+        run: |
+          mkdir -p kbin
+          tar -C kbin -xzf art-macos/lemonadep-macos.tar.gz mach.development.bcm2837
+          arch/arm64/boot/build.sh
+          make qemu KERNEL="$(pwd)/kbin/mach.development.bcm2837"
+
+  build-win-tools:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-openssl
+            mingw-w64-x86_64-dtc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-zlib
+            git
+            make
+
+      - name: Build pacstrip.exe (static libcrypto), lzfse, and copy dtc.exe
+        run: |
+          set -eo pipefail
+          mkdir -p out-win
+          gcc -O2 -Wall -Wextra -static-libgcc -o out-win/pacstrip.exe arch/arm64/tools/pacstrip.c -Wl,-Bstatic -lcrypto -Wl,-Bdynamic -lws2_32 -lcrypt32 -lbcrypt
+          out-win/pacstrip.exe word d65f0fff 1e7e0000
+          cp /mingw64/bin/dtc.exe out-win/dtc.exe
+          git clone --depth 1 https://github.com/lzfse/lzfse.git /tmp/lzfse
+          cmake -S /tmp/lzfse -B /tmp/lzfse-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DCMAKE_C_FLAGS="-static-libgcc"
+          cmake --build /tmp/lzfse-build
+          cp /tmp/lzfse-build/lzfse.exe out-win/lzfse.exe
+          cp /tmp/lzfse-build/liblzfse.dll out-win/liblzfse.dll
+          # Bundle any non-Windows MinGW runtime DLLs required by dtc.exe / lzfse / pacstrip.exe.
+          for bin in out-win/*.exe out-win/*.dll; do
+            ldd "$bin" | awk '/\/mingw64\/bin\// {print $3}' | while read -r dll; do
+              cp -n "$dll" out-win/ || true
+            done
+          done
+          ls -lh out-win/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lemonadep-win-tools
+          path: out-win/
+          retention-days: 14
