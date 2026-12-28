@@ -6,6 +6,7 @@
 
 #define DWC3_GCTL          0xc110u
 #define DWC3_GUSB2PHYCFG0  0xc200u
+#define DWC3_GTXFIFOSIZ(n) (0xc300u + (uint32_t)(n) * 4u)
 #define DWC3_GEVNTADRLO0   0xc400u
 #define DWC3_GEVNTADRHI0   0xc404u
 #define DWC3_GEVNTSIZ0     0xc408u
@@ -28,6 +29,7 @@
 #define DWC3_DEPCMD_DEPENDXFER      0x08u
 #define DWC3_DEPCMD_DEPSTARTCFG     0x09u
 #define DWC3_DEPCMD_CMDACT          (1u << 10)
+#define DWC3_DEPCMD_FORCERM         (1u << 11)
 #define DWC3_DEPCMD_CMDIOC          (1u << 8)
 
 #define DWC3_TRB_CTRL_HWO           (1u << 0)
@@ -128,6 +130,7 @@ static uint32_t dwc3_bulk_trb_len[2];
 static void *dwc3_bulk_buf[2];
 static int dwc3_ep0_state;
 static int dwc3_pending_connect;
+static uint32_t dwc3_pending_cancel;
 static int dwc3_configured;
 static unsigned dwc3_dbg_count;
 
@@ -156,6 +159,16 @@ static inline void dwc3_cache_inv(const void *at, uint64_t bytes)
 	uintptr_t end = ((uintptr_t)at + bytes + 63ULL) & ~63ULL;
 	for (; a < end; a += 64) {
 		__asm__ volatile ("dc ivac, %0" :: "r"(a) : "memory");
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+static inline void dwc3_cache_clean_inv(const void *at, uint64_t bytes)
+{
+	uintptr_t a = (uintptr_t)at & ~63ULL;
+	uintptr_t end = ((uintptr_t)at + bytes + 63ULL) & ~63ULL;
+	for (; a < end; a += 64) {
+		__asm__ volatile ("dc civac, %0" :: "r"(a) : "memory");
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
 }
@@ -195,8 +208,26 @@ static int dwc3_cmd(unsigned ep, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_
 static int dwc3_ep_cfg(unsigned ep, uint32_t type, uint32_t maxpkt, uint32_t fifo, uint32_t epnum, uint32_t action)
 {
 	uint32_t p0 = (type << 1) | (maxpkt << 3) | (fifo << 17) | (action << 30);
-	uint32_t p1 = (1u << 8) | (1u << 10) | (epnum << 25);
+	uint32_t p1 = (1u << 8) | (ep < 2u ? (1u << 10) : 0u) | (epnum << 25);
 	return dwc3_cmd(ep, DWC3_DEPCMD_DEPCFG, p0, p1, 0, NULL);
+}
+
+static void dwc3_end_xfer(unsigned ep)
+{
+	if (dwc3_ep_busy[ep]) {
+		dwc3_cmd(ep, DWC3_DEPCMD_DEPENDXFER | (dwc3_ep_rsc[ep] << 16) | DWC3_DEPCMD_FORCERM | DWC3_DEPCMD_CMDIOC, 0, 0, 0, NULL);
+		dwc3_ep_busy[ep] = 0;
+	}
+}
+
+static void dwc3_reset_bulk_ep(unsigned ep, int notify_cancel)
+{
+	int was_busy = dwc3_ep_busy[ep];
+	dwc3_end_xfer(ep);
+	dwc3_cmd(ep, DWC3_DEPCMD_DEPCLEARSTALL, 0, 0, 0, NULL);
+	if (notify_cancel && was_busy) {
+		dwc3_pending_cancel |= (1u << ep);
+	}
 }
 
 static int dwc3_start_trb(unsigned ep, uint64_t buf_pa, uint32_t len, uint32_t ctrl)
@@ -228,32 +259,30 @@ static void dwc3_ep0_stall(void)
 
 static void dwc3_enable_bulk(void)
 {
-	dwc3_ep_cfg(2, 2u, DWC3_BULK_MAXPKT, 0u, 2u, 0u);
-	dwc3_ep_cfg(3, 2u, DWC3_BULK_MAXPKT, 1u, 3u, 0u);
+	dwc3_end_xfer(2u);
+	dwc3_end_xfer(3u);
+	dwc3_pending_cancel = 0;
+	dwc3_cmd(0u, DWC3_DEPCMD_DEPSTARTCFG | (2u << 16), 0, 0, 0, NULL);
+	dwc3_ep_cfg(2u, 2u, DWC3_BULK_MAXPKT, 0u, 2u, 0u);
+	dwc3_ep_cfg(3u, 2u, DWC3_BULK_MAXPKT, 1u, 3u, 0u);
+	dwc3_cmd(2u, DWC3_DEPCMD_DEPXFERCFG, 1u, 0, 0, NULL);
+	dwc3_cmd(3u, DWC3_DEPCMD_DEPXFERCFG, 1u, 0, 0, NULL);
 	dwc3_wr(DWC3_DALEPENA, (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3));
 	dwc3_configured = 1;
-	dwc3_ep_busy[2] = 0;
-	dwc3_ep_busy[3] = 0;
 }
 
 static void dwc3_handle_setup(void)
 {
 	const uint8_t *s;
 	uint8_t req_type, req;
-	uint16_t val, len;
-	uint64_t packed = 0;
+	uint16_t val, idx, len;
 
 	dwc3_cache_inv(dwc3_dma->setup, sizeof(dwc3_dma->setup));
 	s = dwc3_dma->setup;
-	if (dwc3_dbg_count < 16u) {
-		for (unsigned i = 0; i < 8u; i++) {
-			packed |= ((uint64_t)s[i]) << (i * 8u);
-		}
-		say("dwc3 st", packed);
-	}
 	req_type = s[0];
 	req = s[1];
 	val = (uint16_t)s[2] | ((uint16_t)s[3] << 8);
+	idx = (uint16_t)s[4] | ((uint16_t)s[5] << 8);
 	len = (uint16_t)s[6] | ((uint16_t)s[7] << 8);
 
 	if ((req_type & 0x60u) != 0) {
@@ -271,18 +300,46 @@ static void dwc3_handle_setup(void)
 			dwc3_enable_bulk();
 			dwc3_pending_connect = 1;
 		} else {
+			dwc3_end_xfer(2u);
+			dwc3_end_xfer(3u);
+			dwc3_pending_cancel = 0;
 			dwc3_wr(DWC3_DALEPENA, 3u);
 			dwc3_configured = 0;
 		}
 		dwc3_ep0_state = EP0_STATUS2_WAIT;
 		return;
 	}
-	if (req == 0x0bu || req == 0x01u || req == 0x03u) { /* SET_INTERFACE / CLEAR_FEATURE / SET_FEATURE */
+	if (req == 0x01u) { /* CLEAR_FEATURE */
+		if (req_type == 0x02u && val == 0u) {
+			if (idx == 0x01u) {
+				dwc3_reset_bulk_ep(2u, 1);
+			} else if (idx == 0x81u) {
+				dwc3_reset_bulk_ep(3u, 1);
+			}
+			if (dwc3_dbg_count < 16u) {
+				say("dwc3 clr", idx);
+				dwc3_dbg_count++;
+			}
+		}
+		dwc3_ep0_state = EP0_STATUS2_WAIT;
+		return;
+	}
+	if (req == 0x0bu) { /* SET_INTERFACE */
+		dwc3_reset_bulk_ep(2u, 1);
+		dwc3_reset_bulk_ep(3u, 1);
+		dwc3_ep0_state = EP0_STATUS2_WAIT;
+		return;
+	}
+	if (req == 0x03u) { /* SET_FEATURE */
 		dwc3_ep0_state = EP0_STATUS2_WAIT;
 		return;
 	}
 	if (req == 0x00u) { /* GET_STATUS */
 		uint32_t n = len < 2u ? len : 2u;
+		if (n == 0) {
+			dwc3_ep0_state = EP0_STATUS2_WAIT;
+			return;
+		}
 		dwc3_dma->ep0_buf[0] = 0;
 		dwc3_dma->ep0_buf[1] = 0;
 		dwc3_cache_clean(dwc3_dma->ep0_buf, DWC3_EP0_BUF_BYTES);
@@ -319,6 +376,10 @@ static void dwc3_handle_setup(void)
 		if (slen > len) {
 			slen = len;
 		}
+		if (slen == 0) {
+			dwc3_ep0_state = EP0_STATUS2_WAIT;
+			return;
+		}
 		memcpy(dwc3_dma->ep0_buf, src, slen);
 		dwc3_cache_clean(dwc3_dma->ep0_buf, DWC3_EP0_BUF_BYTES);
 		dwc3_ep0_state = EP0_DATA_IN;
@@ -326,10 +387,14 @@ static void dwc3_handle_setup(void)
 		return;
 	}
 	if (req == 0x08u) { /* GET_CONFIGURATION */
+		if (len == 0) {
+			dwc3_ep0_state = EP0_STATUS2_WAIT;
+			return;
+		}
 		dwc3_dma->ep0_buf[0] = dwc3_configured ? 1u : 0u;
 		dwc3_cache_clean(dwc3_dma->ep0_buf, DWC3_EP0_BUF_BYTES);
 		dwc3_ep0_state = EP0_DATA_IN;
-		dwc3_start_trb(1, (uint64_t)(uintptr_t)dwc3_dma->ep0_buf, len ? 1u : 0u, DWC3_TRB_CTRL_CTL_DATA);
+		dwc3_start_trb(1, (uint64_t)(uintptr_t)dwc3_dma->ep0_buf, 1u, DWC3_TRB_CTRL_CTL_DATA);
 		return;
 	}
 	dwc3_ep0_stall();
@@ -390,6 +455,7 @@ static efi_status dwc3_start_ex(duet_usb_desc_set *set)
 	dwc3_evt_pos = 0;
 	dwc3_configured = 0;
 	dwc3_pending_connect = 0;
+	dwc3_pending_cancel = 0;
 	dwc3_ep0_state = EP0_SETUP;
 	dwc3_dbg_count = 0;
 	memset(dwc3_ep_busy, 0, sizeof(dwc3_ep_busy));
@@ -422,6 +488,19 @@ static efi_status dwc3_start_ex(duet_usb_desc_set *set)
 	dwc3_wr(DWC3_DCFG, dwc3_rd(DWC3_DCFG) & ~((127u << 3) | 7u));
 	dwc3_wr(DWC3_DEVTEN, 7u);
 	dwc3_wr(DWC3_DALEPENA, 0u);
+	{
+		uint32_t f0 = dwc3_rd(DWC3_GTXFIFOSIZ(0));
+		uint32_t f1 = dwc3_rd(DWC3_GTXFIFOSIZ(1));
+		say("dwc3 txfifo0", f0);
+		say("dwc3 txfifo1", f1);
+		if ((f1 & 0xffffu) < 64u) {
+			uint32_t start = (f0 >> 16) + (f0 & 0xffffu);
+			if (start == 0) {
+				start = 0x40u;
+			}
+			dwc3_wr(DWC3_GTXFIFOSIZ(1), 256u | (start << 16));
+		}
+	}
 
 	dwc3_cmd(0, DWC3_DEPCMD_DEPSTARTCFG, 0, 0, 0, NULL);
 	for (unsigned ep = 0; ep < 4u; ep++) {
@@ -463,6 +542,7 @@ static efi_status dwc3_send(uint8_t endpoint, uint64_t size, void *buffer)
 {
 	unsigned ep, idx;
 	uint32_t trb_len;
+	int st;
 
 	if (!dwc3_ready || !dwc3_configured || buffer == NULL) {
 		return EFI_NOT_READY;
@@ -486,11 +566,20 @@ static efi_status dwc3_send(uint8_t endpoint, uint64_t size, void *buffer)
 	if (endpoint == 0x81u) {
 		dwc3_cache_clean(buffer, trb_len ? trb_len : 64u);
 	} else {
-		dwc3_cache_inv(buffer, trb_len ? trb_len : 64u);
+		dwc3_cache_clean_inv(buffer, trb_len ? trb_len : 64u);
 	}
-	if (dwc3_start_trb(ep, (uint64_t)(uintptr_t)buffer, trb_len, DWC3_TRB_CTRL_NORMAL) != 0) {
-		dwc3_ep_busy[ep] = 0;
-		return EFI_DEVICE_ERROR;
+	st = dwc3_start_trb(ep, (uint64_t)(uintptr_t)buffer, trb_len, DWC3_TRB_CTRL_NORMAL);
+	if (st != 0) {
+		dwc3_reset_bulk_ep(ep, 0);
+		st = dwc3_start_trb(ep, (uint64_t)(uintptr_t)buffer, trb_len, DWC3_TRB_CTRL_NORMAL);
+		if (st != 0) {
+			dwc3_ep_busy[ep] = 0;
+			if (dwc3_dbg_count < 16u) {
+				say("dwc3 txerr", ((uint64_t)ep << 32) | (uint64_t)(unsigned)st);
+				dwc3_dbg_count++;
+			}
+			return EFI_DEVICE_ERROR;
+		}
 	}
 	return EFI_SUCCESS;
 }
@@ -507,9 +596,8 @@ static efi_status dwc3_stop(void)
 static efi_status dwc3_abort(uint8_t endpoint)
 {
 	unsigned ep = (endpoint == 0x01u) ? 2u : (endpoint == 0x81u) ? 3u : 0u;
-	if (ep != 0 && dwc3_ep_busy[ep]) {
-		dwc3_cmd(ep, DWC3_DEPCMD_DEPENDXFER | (dwc3_ep_rsc[ep] << 16) | DWC3_DEPCMD_CMDIOC, 0, 0, 0, NULL);
-		dwc3_ep_busy[ep] = 0;
+	if (ep != 0) {
+		dwc3_end_xfer(ep);
 	}
 	return EFI_SUCCESS;
 }
@@ -535,6 +623,16 @@ static efi_status dwc3_handle_event(uint32_t *event, uint64_t *size, duet_usb_ev
 	if (!dwc3_ready) {
 		return EFI_SUCCESS;
 	}
+	if (dwc3_pending_cancel & ((1u << 2) | (1u << 3))) {
+		unsigned ep = (dwc3_pending_cancel & (1u << 2)) ? 2u : 3u;
+		dwc3_pending_cancel &= ~(1u << ep);
+		*event = DWC3_EVT_XFER;
+		data->transfer.status = DWC3_XFER_CANCELLED;
+		data->transfer.endpoint_index = (ep == 2u) ? 0x01u : 0x81u;
+		data->transfer.bytes_completed = 0;
+		data->transfer.data_buffer = dwc3_bulk_buf[ep - 2u];
+		return EFI_SUCCESS;
+	}
 
 	for (unsigned drain = 0; drain < 16u; drain++) {
 		uint32_t count = dwc3_rd(DWC3_GEVNTCOUNT0) & 0xfffcu;
@@ -547,24 +645,22 @@ static efi_status dwc3_handle_event(uint32_t *event, uint64_t *size, duet_usb_ev
 		ev = dwc3_dma->events[dwc3_evt_pos];
 		dwc3_evt_pos = (dwc3_evt_pos + 1u) % (DWC3_EVENT_BUF_BYTES / 4u);
 		dwc3_wr(DWC3_GEVNTCOUNT0, 4u);
-		if (dwc3_dbg_count < 16u) {
-			say("dwc3 ev", ev);
-			dwc3_dbg_count++;
-		}
 
 		if (ev & 1u) {
 			uint32_t dev_ev = (ev >> 8) & 0xfu;
 			if (dev_ev == 1u) { /* USBRST */
+				if (dwc3_dbg_count < 16u) {
+					say("dwc3 rst", ev);
+					dwc3_dbg_count++;
+				}
 				dwc3_wr(DWC3_DCFG, dwc3_rd(DWC3_DCFG) & ~(0x7fu << 3));
 				dwc3_wr(DWC3_DALEPENA, 3u);
 				dwc3_configured = 0;
 				dwc3_pending_connect = 0;
-				if (dwc3_ep_busy[1]) {
-					dwc3_cmd(1u, DWC3_DEPCMD_DEPENDXFER | (dwc3_ep_rsc[1] << 16) | DWC3_DEPCMD_CMDIOC, 0, 0, 0, NULL);
-				}
-				dwc3_ep_busy[1] = 0;
-				dwc3_ep_busy[2] = 0;
-				dwc3_ep_busy[3] = 0;
+				dwc3_pending_cancel = 0;
+				dwc3_end_xfer(1u);
+				dwc3_end_xfer(2u);
+				dwc3_end_xfer(3u);
 				dwc3_ep0_state = EP0_SETUP;
 				if (!dwc3_ep_busy[0]) {
 					dwc3_arm_setup();
@@ -580,8 +676,15 @@ static efi_status dwc3_handle_event(uint32_t *event, uint64_t *size, duet_usb_ev
 					dwc3_arm_setup();
 				}
 			} else if (dev_ev == 0u) { /* DISCONN */
+				if (dwc3_dbg_count < 16u) {
+					say("dwc3 disc", ev);
+					dwc3_dbg_count++;
+				}
 				dwc3_configured = 0;
 				dwc3_pending_connect = 0;
+				dwc3_pending_cancel = 0;
+				dwc3_end_xfer(2u);
+				dwc3_end_xfer(3u);
 				*event = DWC3_EVT_STATE;
 				data->device_state = DWC3_STATE_DISCONNECTED;
 				return EFI_SUCCESS;
@@ -628,6 +731,9 @@ static efi_status dwc3_handle_event(uint32_t *event, uint64_t *size, duet_usb_ev
 					unsigned idx = physep - 2u;
 					uint32_t rem, done;
 
+					if (!dwc3_ep_busy[physep]) {
+						continue;
+					}
 					dwc3_ep_busy[physep] = 0;
 					dwc3_cache_inv(&dwc3_dma->trb[physep], sizeof(duet_dwc3_trb));
 					rem = dwc3_dma->trb[physep].size & 0x00ffffffu;

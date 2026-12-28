@@ -4,8 +4,16 @@
 static void
 reboot(void)
 {
+	static const struct {
+		uint16_t name[12];
+		uint8_t reason;
+	} __attribute__((packed)) fb_reset = {
+		{ 'R', 'E', 'S', 'E', 'T', '_', 'P', 'A', 'R', 'A', 'M', 0 }, 2 /* FASTBOOT_MODE */
+	};
+
 	hc_take_back("before the reset");
 	flush_log();
+	ST->rt->reset_system(3 /* EfiResetPlatformSpecific */, 0, sizeof(fb_reset), (void *)&fb_reset);
 	ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
 	for (;;) {
 	}

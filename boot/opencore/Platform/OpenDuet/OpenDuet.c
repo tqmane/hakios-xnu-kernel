@@ -377,9 +377,15 @@ static void show_value(const char *what, uint64_t value)
 	show_text(line);
 }
 
+static int hyp_watchdog;
+static void rt_reset_system(int type, efi_status status, uint64_t size, const void *data);
+
 static void fail(const char *why, uint64_t value)
 {
 	say(why, value);
+	if (hyp_watchdog) {
+		duet_smc(0x86000005, 2, 0, 0);
+	}
 	for (unsigned n = 0; n < 8; n++) {
 		stripe(n, 0xff0000);
 	}
@@ -388,6 +394,12 @@ static void fail(const char *why, uint64_t value)
 	}
 	show_text(why);
 	show_value("  VALUE", value);
+	{
+		uint64_t freq = READ_SYSREG(CNTFRQ_EL0), from = READ_SYSREG(CNTVCT_EL0);
+		while (READ_SYSREG(CNTVCT_EL0) - from < 7 * freq) {
+		}
+	}
+	rt_reset_system(3 /* EfiResetPlatformSpecific -> fastboot */, 0, 0, NULL);
 	for (;;) {
 		__asm__ volatile ("wfe");
 	}
@@ -435,7 +447,6 @@ struct range {
 static struct range ram[MAX_RANGES], reserved[MAX_RANGES];
 static unsigned ram_count, reserved_count;
 static int psci_hvc;
-static int hyp_watchdog;
 static int spmi_pmic_arb;
 static uint64_t usb_dwc3[4];            /* the USB controllers (snps,dwc3) the tree has on: their registers */
 static unsigned usb_dwc3_count;
@@ -1969,17 +1980,23 @@ static void sdam_set_bootloader_reason(void)
 		return;
 	}
 	nchan = core[1] & 0x7ffu;
+	if (nchan == 0 || nchan > 512u) {
+		nchan = 512u;
+	}
 	for (uint32_t i = 0; i < nchan; i++) {
-		if (((core[(0x900u + 4u * i) / 4] >> 8) & 0xfffu) == 0x071u) {
+		uint32_t m = core[(0x900u + 4u * i) / 4];
+		if (((m >> 8) & 0xfffu) == 0x071u && (cnfg[(0x700u + 4u * i) / 4] & 0x7u) == 0u) {
 			apid = i;
 			break;
 		}
 	}
-	if (apid == 0xffffffffu || (cnfg[(0x700u + 4u * apid) / 4] & 0x7u) != 0u) {
+	if (apid == 0xffffffffu) {
+		say("sdam fb", 0xffffffffffffffffULL);
 		return;
 	}
 	obs = (volatile uint32_t *)(uintptr_t)(0x0e600000ULL + (uint64_t)apid * 0x80ULL);
 	obs[0] = (1u << 27) | (0x48u << 4);
+	__asm__ volatile ("dsb sy" ::: "memory");
 	for (unsigned k = 0; k < 100000u; k++) {
 		st = obs[2];
 		if (st & 1u) {
@@ -1987,18 +2004,22 @@ static void sdam_set_bootloader_reason(void)
 		}
 	}
 	if ((obs[2] & 0xfu) != 1u) {
+		say("sdam fb", ((uint64_t)apid << 32) | 0xdead0000ULL | (obs[2] & 0xffffu));
 		return;
 	}
 	before = obs[6] & 0xffu;
 	wanted = (before & 1u) | (2u << 1);
 	chn = (volatile uint32_t *)(uintptr_t)(0x0c600000ULL + (uint64_t)apid * 0x10000ULL);
 	chn[4] = wanted;
+	__asm__ volatile ("dsb sy" ::: "memory");
 	chn[0] = (0x48u << 4);
+	__asm__ volatile ("dsb sy" ::: "memory");
 	for (unsigned k = 0; k < 100000u; k++) {
 		if (chn[2] & 1u) {
 			break;
 		}
 	}
+	say("sdam fb", ((uint64_t)apid << 32) | ((uint64_t)before << 16) | ((uint64_t)wanted << 8) | (chn[2] & 0xffu));
 }
 
 static void rt_reset_system(int type, efi_status status, uint64_t size, const void *data)
@@ -2012,17 +2033,17 @@ static void rt_reset_system(int type, efi_status status, uint64_t size, const vo
 	if (hyp_watchdog) {
 		duet_smc(0x86000005, 2, 0, 0);
 	}
-	puts_(type == 2 ? "OpenDuet: power off asked\n" : "OpenDuet: reset asked\n");
+	puts_(type == 2 ? "OpenDuet: power off asked\n" : (type == 3 ? "OpenDuet: fastboot reset asked\n" : "OpenDuet: reset asked\n"));
 	if (uart == NULL && screen_ready) {
-		/* (no serial port: hold the loader's last lines for 10 s before resetting) */
+		/* (no serial port: hold the loader's last lines for 3 s before resetting) */
 		for (unsigned n = 0; n < 8; n++) {
 			stripe(n, 0xff00ff);
 		}
 		uint64_t freq = READ_SYSREG(CNTFRQ_EL0), from = READ_SYSREG(CNTVCT_EL0);
-		while (READ_SYSREG(CNTVCT_EL0) - from < 10 * freq) {
+		while (READ_SYSREG(CNTVCT_EL0) - from < 3 * freq) {
 		}
 	}
-	if (type != 2) {
+	if (type == 3) {
 		sdam_set_bootloader_reason();
 	}
 	if (psci_hvc) {

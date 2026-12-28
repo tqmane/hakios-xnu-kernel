@@ -39,7 +39,23 @@ wdt_pet(void)
 {
 	uint64_t freq = READ_SYSREG(CNTFRQ_EL0);
 
-	if (wdt_armed && READ_SYSREG(CNTVCT_EL0) - host_last_cmd < HOST_SILENCE_SECONDS * freq) {
+	if (PLAT != &platform_qemu_virt && host_last_cmd != 0 &&
+	    READ_SYSREG(CNTVCT_EL0) - host_last_cmd >= HOST_SILENCE_SECONDS * freq) {
+		static const struct {
+			uint16_t name[12];
+			uint8_t reason;
+		} __attribute__((packed)) fb_reset = {
+			{ 'R', 'E', 'S', 'E', 'T', '_', 'P', 'A', 'R', 'A', 'M', 0 }, 2 /* FASTBOOT_MODE */
+		};
+		if (wdt_armed) {
+			smc_call(VIRT_WDT_PET, 0, 0, NULL, NULL);
+		}
+		print("watchdog: host silent for %d s; rebooting to fastboot\n", (uint64_t)HOST_SILENCE_SECONDS);
+		ST->rt->reset_system(3 /* EfiResetPlatformSpecific */, 0, sizeof(fb_reset), (void *)&fb_reset);
+		ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
+		return;
+	}
+	if (wdt_armed) {
 		smc_call(VIRT_WDT_PET, 0, 0, NULL, NULL);
 	}
 }

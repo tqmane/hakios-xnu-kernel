@@ -13,8 +13,29 @@ void *
 memset(void *dst, int c, size_t n)
 {
 	uint8_t *d = dst;
+	uint8_t b = (uint8_t)c;
+
+	while (n > 0 && ((uintptr_t)d & 7) != 0) {
+		*d++ = b;
+		n--;
+	}
+	if (n >= 8) {
+		uint64_t w = (uint64_t)b * 0x0101010101010101ULL;
+		uint64_t *dw = (uint64_t *)d;
+
+		for (; n >= 32; n -= 32, dw += 4) {
+			dw[0] = w;
+			dw[1] = w;
+			dw[2] = w;
+			dw[3] = w;
+		}
+		for (; n >= 8; n -= 8) {
+			*dw++ = w;
+		}
+		d = (uint8_t *)dw;
+	}
 	while (n--) {
-		*d++ = (uint8_t)c;
+		*d++ = b;
 	}
 	return dst;
 }
