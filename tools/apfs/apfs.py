@@ -594,9 +594,11 @@ class Volume:
         self.next_doc_id = struct.unpack_from("<I", b, off)[0]
         off += 4
         self.role = struct.unpack_from("<H", b, off)[0]
+        self.fext_tree_oid = struct.unpack_from("<Q", b, 1032)[0] if (self.sealed and len(b) >= 1040) else 0
         self.xid = obj_hdr(b)[1]
         self._omap = None
         self._tree = None
+        self._fext_tree = None
 
     @property
     def case_insensitive(self):
@@ -618,6 +620,12 @@ class Volume:
             self._tree = Btree(self.c.blocks, self.root_tree_oid,
                                resolve=self.omap.resolver(), name="fstree")
         return self._tree
+
+    @property
+    def fext_tree(self):
+        if self._fext_tree is None and self.fext_tree_oid:
+            self._fext_tree = Btree(self.c.blocks, self.fext_tree_oid, name="fext")
+        return self._fext_tree
 
     # -------- records
 
@@ -674,6 +682,18 @@ class Volume:
     def extents(self, stream_id):
         """(logical offset, length, physical block) for one data stream, in order."""
         out = []
+        if self.fext_tree is not None:
+            def fext_less(k):
+                return struct.unpack_from("<Q", k, 0)[0] < stream_id
+            for k, v in self.fext_tree.iter_from(fext_less):
+                pid, logical = struct.unpack_from("<QQ", k, 0)
+                if pid != stream_id:
+                    break
+                len_and_flags, phys = struct.unpack_from("<QQ", v, 0)
+                out.append((logical, len_and_flags & J_FILE_EXTENT_LEN_MASK, phys))
+            if out:
+                out.sort()
+                return out
         for k, v in self.records(stream_id, TYPE_FILE_EXTENT):
             logical = struct.unpack_from("<Q", k, 8)[0]
             len_and_flags, phys, _crypto = struct.unpack_from("<QQQ", v, 0)
