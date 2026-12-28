@@ -203,7 +203,7 @@ jobs:
           QEMU_MEMORY: 10G
         run: |
           mkdir -p kbin
-          tar -C kbin -xzf art-macos/lemonadep-macos.tar.gz mach.development.bcm2837
+          tar -C kbin -xzf art-macos/lemonadep-macos.tar.gz ./mach.development.bcm2837
           arch/arm64/boot/build.sh
           make qemu KERNEL="$(pwd)/kbin/mach.development.bcm2837"
 
