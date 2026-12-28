@@ -158,10 +158,6 @@ jobs:
         continue-on-error: true
         run: kernel/syntax-check.sh
 
-      - name: workbench host tests (diagnostic; upstream common may have unrelated failures)
-        continue-on-error: true
-        run: make test
-
       - name: Build loader-lemonadep.efi, loader-qemu.efi, and OpenDuet.bin
         run: |
           mkdir -p out-linux/lemonadep out-linux/qemu
@@ -180,6 +176,10 @@ jobs:
             out-linux/loader-qemu.efi
             out-linux/OpenDuet.bin
           retention-days: 14
+
+      - name: workbench host tests (diagnostic, bounded 5 min)
+        continue-on-error: true
+        run: timeout 300 make test
 
   build-qemu-verify:
     needs: [build-macos, build-linux-verify]
@@ -246,7 +246,7 @@ jobs:
           echo "--- standalone dtc.exe --version ---"
           cmd.exe //c 'set PATH=C:\Windows\System32 && out-win\dtc\dtc.exe --version'
           git clone --depth 1 https://github.com/lzfse/lzfse.git /tmp/lzfse
-          cmake -S /tmp/lzfse -B /tmp/lzfse-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DCMAKE_C_FLAGS="-static-libgcc"
+          cmake -S /tmp/lzfse -B /tmp/lzfse-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DBUILD_SHARED_LIBS=ON -DCMAKE_C_FLAGS="-static-libgcc"
           cmake --build /tmp/lzfse-build
           cp /tmp/lzfse-build/lzfse.exe out-win/lzfse.exe
           cp /tmp/lzfse-build/liblzfse.dll out-win/liblzfse.dll
