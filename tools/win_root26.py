@@ -83,6 +83,8 @@ def set_cs_adhoc(path: pathlib.Path) -> bool:
     sb_magic, _sb_len, sb_count = struct.unpack_from('>III', data, sig_off)
     if sb_magic != 0xfade0cc0:  # CSMAGIC_EMBEDDED_SIGNATURE
         return False
+    changed = False
+    found = False
     for i in range(sb_count):
         idx_off = sig_off + 12 + i * 8
         if idx_off + 8 > len(data):
@@ -90,12 +92,14 @@ def set_cs_adhoc(path: pathlib.Path) -> bool:
         _slot, blob_off = struct.unpack_from('>II', data, idx_off)
         cd_off = sig_off + blob_off
         if cd_off + 16 <= len(data) and struct.unpack_from('>I', data, cd_off)[0] == 0xfade0c02:
+            found = True
             flags = struct.unpack_from('>I', data, cd_off + 12)[0]
             if not (flags & 0x2):
                 struct.pack_into('>I', data, cd_off + 12, flags | 0x2)
-                path.write_bytes(data)
-            return True
-    return False
+                changed = True
+    if changed:
+        path.write_bytes(data)
+    return found
 
 
 def write_root_manifest(tree: pathlib.Path, manifest_path: pathlib.Path) -> None:
