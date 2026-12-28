@@ -67,6 +67,8 @@ enum {
 	                                         * FT6x36 ...) on I2C, wired as touch-i2c { } says (board/ft5x06.c) */
 	HAKIOS_HAS_BLUETOOTH_WCN6750 = 1u << 22, /* a WCN6750's Bluetooth on serial engine 7 of the first QUP, BT_EN on pin 85,
 	                                         * as redwood has it (board/bt_wcn6750.c, board/bt_host.c) */
+	HAKIOS_HAS_TOUCH_SYNAPTICS_TCM = 1u << 23, /* a Synaptics TCM controller (e.g. S3908) on I2C, wired as touch-i2c { }
+	                                         * says (board/synaptics_tcm.c) */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 };
 
@@ -286,6 +288,7 @@ struct hakios_board {
 		uint8_t address;                /* its 7-bit I2C address (the family's is 0x38) */
 		uint8_t contacts;               /* how many fingers the chip reports at most: 1 to 10 */
 		int16_t analog_enable;          /* a pin that switches the chip's analog supply on (high), -1: none */
+		int16_t io_enable;              /* a pin that switches the chip's 1.8 V I/O supply on (high), -1: none */
 		const char *io_supply, *analog_supply;  /* regulators by their names in RPMh's command database; NULL: not
 		                                 * this driver's to switch (always on, or switched by the pin above) */
 		uint16_t analog_mv;             /* what the analog supply is asked for, in millivolts; 0 without one */

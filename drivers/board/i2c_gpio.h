@@ -212,4 +212,34 @@ i2c_gpio_write_regs(const struct i2c_gpio *bus, uint8_t addr, uint8_t reg, const
 	return answered;
 }
 
+/* Raw write of `count' bytes to `addr' (7 bits) with no register prefix, on a bus taken. */
+static inline bool __attribute__((unused))
+i2c_gpio_raw_write(const struct i2c_gpio *bus, uint8_t addr, const uint8_t *data, unsigned count)
+{
+	bool answered;
+
+	i2c_gpio_start(bus);
+	answered = i2c_gpio_write(bus, (uint8_t)(addr << 1));
+	for (unsigned i = 0; answered && i < count; i++) {
+		answered = i2c_gpio_write(bus, data[i]);
+	}
+	i2c_gpio_stop(bus);
+	return answered;
+}
+
+/* Raw read of `count' bytes from `addr' (7 bits) with no register prefix, on a bus taken. */
+static inline bool __attribute__((unused))
+i2c_gpio_raw_read(const struct i2c_gpio *bus, uint8_t addr, uint8_t *data, unsigned count)
+{
+	bool answered;
+
+	i2c_gpio_start(bus);
+	answered = i2c_gpio_write(bus, (uint8_t)(addr << 1 | 1));
+	for (unsigned i = 0; answered && i < count; i++) {
+		data[i] = i2c_gpio_read(bus, i + 1 < count);
+	}
+	i2c_gpio_stop(bus);
+	return answered;
+}
+
 #endif /* HAKIOS_I2C_GPIO_H */
