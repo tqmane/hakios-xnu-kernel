@@ -349,9 +349,20 @@ def place(item):
     if PRUNE and rel.endswith('.loctable') and trim_loctable(src, dst):
         return 0
     if is_arm64e_macho(src):
-        r = subprocess.run([PACSTRIP, 'macho', src, dst], capture_output=True, text=True)
-        if r.returncode != 0:
-            raise RuntimeError(f'pacstrip {rel}: {r.stderr.strip()}')
+        if os.name == 'nt' and (len(src) >= 240 or len(dst) >= 240):
+            import tempfile
+            with tempfile.TemporaryDirectory(prefix='ps_', dir=os.path.dirname(os.path.dirname(I))) as td:
+                tsrc = os.path.join(td, 'in')
+                tdst = os.path.join(td, 'out')
+                shutil.copy2(src, tsrc)
+                r = subprocess.run([PACSTRIP, 'macho', tsrc, tdst], capture_output=True, text=True)
+                if r.returncode != 0:
+                    raise RuntimeError(f'pacstrip {rel}: {r.stderr.strip()}')
+                shutil.copy2(tdst, dst)
+        else:
+            r = subprocess.run([PACSTRIP, 'macho', src, dst], capture_output=True, text=True)
+            if r.returncode != 0:
+                raise RuntimeError(f'pacstrip {rel}: {r.stderr.strip()}')
         shutil.copymode(src, dst)
         return 1
     # A hard link where it can be one, as the cache's files are (main()): the tree is a few GB of files the
