@@ -634,7 +634,7 @@ read_constants_block(struct reader *r)
       case CST_CODE_FLOAT:
          if (e.num_ops < 1)
             return fail(r, "FLOAT constant without a value");
-         if (!air_type_is_float(cur))
+         if (!air_type_is_float(air_type_scalar(cur)))
             return fail(r, "FLOAT constant of a non-float type");
          if (!(c = new_constant(r, cur, AIR_CONST_FLOAT)))
             return false;

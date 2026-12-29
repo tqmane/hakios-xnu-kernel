@@ -123,6 +123,8 @@ static MiniIOSurface *  gSurfaceTable[MINISURF_TABLE_SIZE];     /* index = surfa
 static uint32_t         gSurfaceNext = 1;
 extern "C" uint64_t     hakios_gpu_trim_all(void);     /* (BoardGPU.cpp) */
 extern "C" void         hakios_gpu_log_memory(const char * why); /* (BoardGPU.cpp) */
+extern "C" uint64_t     hakios_normal_nc_lo, hakios_normal_nc_hi; /* (pmap_arm64) */
+static TUNABLE(uint32_t, gFbLowDma, "fb_lowdma", 1);
 static uint32_t         gSurfaceCount;
 static uint64_t         gSurfaceBytes;
 static uint32_t         gSurfaceUnheld;         /* surfaces around client memory that could not be made (said a few times) */
@@ -273,11 +275,92 @@ surfaceMemoryClear(thread_call_param_t unused0 __unused, thread_call_param_t unu
 static uint32_t gScanoutWidth, gScanoutHeight;
 static IOLock * gScanoutLock;
 static struct {
-	IOBufferMemoryDescriptor *      memory;
+	IOMemoryDescriptor *            memory;
+	IOMemoryMap *                   kmap;
+	uint8_t *                       kbase;
+	vm_size_t                       bytes;
 	uint64_t                        phys;
+	bool                            lowDma;
 	bool                            busy;
 	bool                            lingering;     /* let go by its surface while somebody else still held the memory */
 } gScanoutSlot[SCANOUT_SLOTS];
+
+static IOLock *         gLowDmaLock;
+static bool             gLowDmaInit;
+static uint64_t         gLowDmaBase, gLowDmaFloor, gLowDmaCursor;
+
+bool
+MiniIOSurfaceAllocLowDma(vm_size_t bytes, uint64_t * physOut, IOMemoryDescriptor ** memOut,
+    IOMemoryMap ** mapOut, uint8_t ** virtOut)
+{
+	vm_size_t need = round_page(bytes);
+	uint64_t phys = 0;
+
+	if (!gFbLowDma || need == 0) {
+		return false;
+	}
+	if (gLowDmaLock == NULL) {
+		IOLock * l = IOLockAlloc();
+		if (l == NULL) {
+			return false;
+		}
+		if (!OSCompareAndSwapPtr(NULL, l, &gLowDmaLock)) {
+			IOLockFree(l);
+		}
+	}
+	IOLockLock(gLowDmaLock);
+	if (!gLowDmaInit) {
+		uint64_t base = 0;
+		uint32_t mb = 0;
+		gLowDmaInit = true;
+		if (PE_parse_boot_argn("lowdma", &base, sizeof(base)) && base != 0 && base < 0x100000000ULL) {
+			if (!PE_parse_boot_argn("lowdma_mb", &mb, sizeof(mb)) || mb == 0) {
+				mb = 16;
+			}
+			uint64_t total = (uint64_t) mb << 20;
+			if (total > 0x100000000ULL - base) {
+				total = (0x100000000ULL - base) & ~(uint64_t) PAGE_MASK;
+			}
+			const uint64_t reserve = total > (32ULL << 20) ? (32ULL << 20) : 0;
+			if (total > reserve) {
+				uint64_t hi = (base + total) & ~(uint64_t) PAGE_MASK;
+				gLowDmaBase = base;
+				gLowDmaFloor = base + reserve;
+				gLowDmaCursor = hi;
+				if (hakios_normal_nc_lo == 0 || base < hakios_normal_nc_lo) {
+					hakios_normal_nc_lo = base;
+				}
+				if (hi > hakios_normal_nc_hi) {
+					hakios_normal_nc_hi = hi;
+				}
+				IOLog("MiniIOSurface: lowdma pool %#llx..%#llx (%u MB, reserving lower %llu MB)\n",
+				    (unsigned long long) base, (unsigned long long) hi, mb, (unsigned long long) (reserve >> 20));
+			}
+		}
+	}
+	if (gLowDmaCursor >= gLowDmaFloor && gLowDmaCursor - gLowDmaFloor >= need) {
+		gLowDmaCursor -= need;
+		phys = gLowDmaCursor;
+	}
+	IOLockUnlock(gLowDmaLock);
+	if (phys == 0) {
+		return false;
+	}
+	IOMemoryDescriptor * mem = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress) phys, need, kIODirectionInOut);
+	if (mem == NULL) {
+		return false;
+	}
+	IOMemoryMap * map = mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+	if (map == NULL) {
+		mem->release();
+		return false;
+	}
+	*physOut = phys;
+	*memOut = mem;
+	*mapOut = map;
+	*virtOut = (uint8_t *) map->getVirtualAddress();
+	return true;
+}
 
 static IOBufferMemoryDescriptor *
 surfaceMemory(vm_size_t bytes)
@@ -447,7 +530,12 @@ MiniIOSurface::free(void)
 		memory->release();
 		memory = NULL;
 	} else if (memory != NULL) {
-		surfaceMemoryBack(memory);
+		IOBufferMemoryDescriptor * buf = OSDynamicCast(IOBufferMemoryDescriptor, memory);
+		if (buf != NULL) {
+			surfaceMemoryBack(buf);
+		} else {
+			memory->release();
+		}
 		memory = NULL;
 	}
 	OSObject::free();
@@ -467,18 +555,40 @@ MiniIOSurfaceSetScanout(uint32_t width, uint32_t height)
 	}
 	gScanoutLock = IOLockAlloc();
 	for (unsigned i = 0; i < SCANOUT_SLOTS; i++) {
-		IOBufferMemoryDescriptor * memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-		    kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, 0x00000000fffff000ULL);
-		uint64_t phys = memory != NULL ? memory->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
+		IOMemoryDescriptor * mem = NULL;
+		IOMemoryMap * kmap = NULL;
+		uint8_t * kbase = NULL;
+		uint64_t phys = 0;
+		bool lowDma = false;
 
-		if (memory == NULL || phys == 0 || phys + bytes > 0x100000000ULL) {
+		IOBufferMemoryDescriptor * buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+		    kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, 0x00000000fffff000ULL);
+		if (buf != NULL) {
+			phys = buf->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
+			if (phys != 0 && phys + bytes <= 0x100000000ULL) {
+				mem = buf;
+				kbase = (uint8_t *) buf->getBytesNoCopy();
+			} else {
+				buf->release();
+				phys = 0;
+			}
+		}
+		if (mem == NULL && MiniIOSurfaceAllocLowDma(bytes, &phys, &mem, &kmap, &kbase)) {
+			lowDma = true;
+		}
+		if (mem == NULL || phys == 0 || phys + bytes > 0x100000000ULL) {
 			IOLog("MiniIOSurface: scanout: no piece %u of %lu KB below 4 GB (%s %#llx)\n", i, (unsigned long) (bytes >> 10),
-			    memory == NULL ? "none given" : "given at", (unsigned long long) phys);
-			OSSafeReleaseNULL(memory);
+			    mem == NULL ? "none given" : "given at", (unsigned long long) phys);
+			OSSafeReleaseNULL(kmap);
+			OSSafeReleaseNULL(mem);
 			break;
 		}
-		gScanoutSlot[i].memory = memory;
+		gScanoutSlot[i].memory = mem;
+		gScanoutSlot[i].kmap = kmap;
+		gScanoutSlot[i].kbase = kbase;
+		gScanoutSlot[i].bytes = bytes;
 		gScanoutSlot[i].phys = phys;
+		gScanoutSlot[i].lowDma = lowDma;
 		made++;
 	}
 	IOLog("MiniIOSurface: scanout: %u pieces of %lu KB below 4 GB put aside for the window server's %ux%u frames, the first at %#llx\n",
@@ -895,17 +1005,23 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 			}
 			for (unsigned i = 0; i < SCANOUT_SLOTS && s->memory == NULL; i++) {
 				if (gScanoutSlot[i].memory != NULL && !gScanoutSlot[i].busy &&
-				    gScanoutSlot[i].memory->getCapacity() >= (vm_size_t) PAGE_SIZE + alloc) {
+				    gScanoutSlot[i].bytes >= (vm_size_t) PAGE_SIZE + alloc) {
 					gScanoutSlot[i].busy = true;
 					s->memory = gScanoutSlot[i].memory;
 					s->memory->retain();
 					s->scanoutPhys = gScanoutSlot[i].phys;
+					s->scanoutLowDma = gScanoutSlot[i].lowDma;
+					s->kbase = gScanoutSlot[i].kbase;
 				}
 			}
 			IOLockUnlock(gScanoutLock);
-			if (s->memory != NULL) {
-				bzero(s->memory->getBytesNoCopy(), (size_t) PAGE_SIZE + alloc);
-				surfaceMemoryWriteBack(s->memory->getBytesNoCopy(), (vm_size_t) PAGE_SIZE + alloc);
+			if (s->memory != NULL && s->kbase != NULL) {
+				bzero(s->kbase, (size_t) PAGE_SIZE + alloc);
+				if (!s->scanoutLowDma) {
+					surfaceMemoryWriteBack(s->kbase, (vm_size_t) PAGE_SIZE + alloc);
+				} else {
+					__asm__ volatile ("dsb sy" ::: "memory");
+				}
 			}
 			IOLog("MiniIOSurface: a %ux%u frame of the window server's (%u bytes): %s (%#llx)\n", width, height, alloc,
 			    s->scanoutPhys != 0 ? "in one piece, for the display controller" : "no piece put aside free, as any other",
@@ -933,7 +1049,15 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		*error = kIOReturnNoMemory;
 		return NULL;
 	}
-	s->kbase = (uint8_t *) s->memory->getBytesNoCopy();
+	if (s->kbase == NULL) {
+		IOBufferMemoryDescriptor * buf = OSDynamicCast(IOBufferMemoryDescriptor, s->memory);
+		s->kbase = buf != NULL ? (uint8_t *) buf->getBytesNoCopy() : NULL;
+	}
+	if (s->kbase == NULL) {
+		s->release();
+		*error = kIOReturnNoMemory;
+		return NULL;
+	}
 	s->values = OSDictionary::withCapacity(4);
 	s->kpixels = s->kbase + PAGE_SIZE;
 	if (wrapped != NULL) {
@@ -1562,7 +1686,8 @@ IOSurfaceRootUserClient::addRef(MiniIOSurface * surface)
 		fRefs = refs;
 		fRefCapacity = capacity;
 	}
-	map = surface->memory->createMappingInTask(fTask, 0, kIOMapAnywhere);
+	map = surface->memory->createMappingInTask(fTask, 0,
+	    kIOMapAnywhere | (surface->scanoutLowDma ? kIOMapWriteCombineCache : 0));
 	if (map == NULL) {
 		IOLog("MiniIOSurface: cannot map surface %u (%u bytes) into the client\n", surface->sid, surface->info.allocSize);
 		return NULL;

@@ -585,7 +585,8 @@ public:
 	volatile uint32_t * fCtlRegs;
 	volatile uint32_t * fIntfRegs;
 	uint32_t        fPipePhys, fCtlPhys, fIntfPhys, fIntfIndex;
-	IOBufferMemoryDescriptor * fFlipMemory[FLIP_BUFFERS];
+	IOMemoryDescriptor * fFlipMemory[FLIP_BUFFERS];
+	IOMemoryMap *        fFlipMap[FLIP_BUFFERS];
 	uint32_t        fFlipBit;
 	uint32_t        fStatFlips, fStatFlipsOver, fStatUnderruns, fFlipChecks, fStatFlushPending;
 	/* scanout (gScanout): the window server's surface on the panel, or flushed and not yet taken (each held, and its
@@ -1112,14 +1113,26 @@ IOMobileFramebuffer::flipStart(void)
 	 * first flips: an underrun at the interface, and flipping is undone, the firmware's buffer shown again.)
 	 */
 	for (unsigned i = 1; i < count; i++) {
-		fFlipMemory[i] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+		IOBufferMemoryDescriptor * buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
 		    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache, frame, 0x00000000fffff000ULL);
-		fFlipPhys[i] = fFlipMemory[i] != NULL ? fFlipMemory[i]->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
-		fFlipVirt[i] = fFlipMemory[i] != NULL ? (uint8_t *) fFlipMemory[i]->getBytesNoCopy() : NULL;
+		if (buf != NULL) {
+			fFlipPhys[i] = buf->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
+			if (fFlipPhys[i] != 0 && fFlipPhys[i] + frame <= 0x100000000ULL) {
+				fFlipMemory[i] = buf;
+				fFlipVirt[i] = (uint8_t *) buf->getBytesNoCopy();
+			} else {
+				buf->release();
+				fFlipPhys[i] = 0;
+			}
+		}
+		if (fFlipMemory[i] == NULL) {
+			MiniIOSurfaceAllocLowDma(frame, &fFlipPhys[i], &fFlipMemory[i], &fFlipMap[i], &fFlipVirt[i]);
+		}
 		if (fFlipVirt[i] == NULL || fFlipPhys[i] == 0 || fFlipPhys[i] + frame > 0x100000000ULL) {
 			IOLog("MiniIOMobileFramebuffer: flipping: no %zu KB in one piece below 4 GB for buffer %u (%#llx)%s\n", frame >> 10, i,
 			    (unsigned long long) fFlipPhys[i], scanSlots != 0 ? ": the window server's frames shown as they are, and the firmware's "
 			    "buffer" : ": off");
+			OSSafeReleaseNULL(fFlipMap[i]);
 			OSSafeReleaseNULL(fFlipMemory[i]);
 			fFlipVirt[i] = NULL;
 			fFlipPhys[i] = 0;

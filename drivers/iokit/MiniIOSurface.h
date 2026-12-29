@@ -115,7 +115,7 @@ class MiniIOSurface : public OSObject
 public:
 	uint32_t                        sid;
 	uint32_t                        holders;        /* clients, send rights, kernel users */
-	IOBufferMemoryDescriptor *      memory;         /* one page of shared state, then the pixels */
+	IOMemoryDescriptor *            memory;         /* one page of shared state, then the pixels */
 	uint8_t *                       kbase;          /* the same, in the kernel */
 	/*
 	 * ... unless the surface was made around memory its maker has already (IOSurfaceAddress):
@@ -161,6 +161,7 @@ public:
 	/* the physical address of `memory` when it is one piece below 4 GB, for the display controller to fetch the pixels
 	 * from itself (MiniIOSurfaceSetScanout); 0 otherwise */
 	uint64_t                        scanoutPhys;
+	bool                            scanoutLowDma;
 	uint32_t                        purgeable;
 	/*
 	 * Of `holders`, those of other parts of the kernel (MiniIOSurfaceCopy(): a swap the display has yet to show, a GPU
@@ -240,6 +241,8 @@ void            MiniIOSurfaceDrop(MiniIOSurface * surface);
  * in one piece below 4 GB, which the display controller can show directly, scaled to the panel (MiniIOMobileFramebuffer:
  * scanout) -- no copy of the frame by the processor. 0 x 0: none such.
  */
+bool            MiniIOSurfaceAllocLowDma(vm_size_t bytes, uint64_t * physOut, IOMemoryDescriptor ** memOut,
+    IOMemoryMap ** mapOut, uint8_t ** virtOut);
 unsigned        MiniIOSurfaceSetScanout(uint32_t width, uint32_t height);
 /* where the display controller fetches SURFACE's first pixel from, or 0 when it cannot (not such a surface) */
 uint64_t        MiniIOSurfaceScanoutAddress(MiniIOSurface * surface);

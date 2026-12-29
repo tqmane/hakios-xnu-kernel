@@ -790,8 +790,18 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
 
    switch (k->ckind) {
    case AIR_CONST_INT:
-   case AIR_CONST_FLOAT:
-      return air_val_ssa(c, reinterpret_float(c, t, scalar_constant(c, air_type_scalar(t), k->u)));
+   case AIR_CONST_FLOAT: {
+      nir_def *sc = reinterpret_float(c, air_type_scalar(t), scalar_constant(c, air_type_scalar(t), k->u));
+      if (t->kind == AIR_TYPE_VECTOR) {
+         if (t->count == 0 || t->count > 16)
+            return NULL;
+         nir_def *elems[16];
+         for (unsigned i = 0; i < t->count; i++)
+            elems[i] = sc;
+         sc = nir_vec(&c->b, elems, t->count);
+      }
+      return air_val_ssa(c, sc);
+   }
 
    case AIR_CONST_NULL:
       if (t->kind == AIR_TYPE_POINTER) {
@@ -7911,11 +7921,14 @@ write_constant(struct air_ctx *c, const struct air_type *t, const struct air_val
       return true;
    case AIR_CONST_INT:
    case AIR_CONST_FLOAT: {
-      const unsigned bytes = t->kind == AIR_TYPE_INT ? (t->bits + 7) / 8 : t->kind == AIR_TYPE_HALF || t->kind == AIR_TYPE_BFLOAT ? 2 :
-                             t->kind == AIR_TYPE_FLOAT ? 4 : t->kind == AIR_TYPE_DOUBLE ? 8 : 0;
-      if (bytes == 0 || bytes > 8)
+      const struct air_type *sc = air_type_scalar(t);
+      const unsigned count = t->kind == AIR_TYPE_VECTOR ? t->count : 1;
+      const unsigned bytes = sc->kind == AIR_TYPE_INT ? (sc->bits + 7) / 8 : sc->kind == AIR_TYPE_HALF || sc->kind == AIR_TYPE_BFLOAT ? 2 :
+                             sc->kind == AIR_TYPE_FLOAT ? 4 : sc->kind == AIR_TYPE_DOUBLE ? 8 : 0;
+      if (bytes == 0 || bytes > 8 || (uint64_t)bytes * count > size)
          return false;
-      memcpy(dst, &k->u, bytes);   /* little-endian, as the GPU reads it */
+      for (unsigned i = 0; i < count; i++)
+         memcpy(dst + (uint64_t)i * bytes, &k->u, bytes);   /* little-endian, as the GPU reads it */
       return true;
    }
    case AIR_CONST_DATA:
