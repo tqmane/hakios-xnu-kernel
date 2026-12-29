@@ -10,7 +10,7 @@
 
 	features = "buttons-pmic", "touch-synaptics-tcm", "gpu-a660",
 	           "cpufreq-epss", "ddr-rpmh", "display-scan",
-	           "adsp", "mic-wcd938x", "torch-pm8350c", "bluetooth-wcn-uart";
+	           "adsp", "mic-wcd938x", "torch-pm8350c", "haptic-aw8697", "bluetooth-wcn-uart";
 
 	// Panel: qcom,mdss_dsi_samsung_amb670yf01_dsc_cmd (1440x3216 DSC command mode).
 	// DCS 0x51 is 2-byte MSB-first (e.g. `51 07 ff` = normal max 2047) per live FDT.
@@ -102,6 +102,14 @@
 	torch {
 		flash = <0x2ee>;                 // PM8350C qcom,flash_led@ee00
 		alarm = <0x20a>;                 // PM8350C qcom,temp-alarm@a00
+	};
+
+	haptic {
+		sda = <72>;
+		scl = <73>;
+		reset = <75>;
+		interrupt = <14>;
+		f0-calibration = <0x00>;
 	};
 
 	// QCA6490 / WCN6855 Bluetooth on QUPv3 SE18 (qupv3_wrap2_s4, 0x890000), TLMM BT_EN GPIO 65.

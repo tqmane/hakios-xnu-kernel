@@ -69,6 +69,7 @@ enum {
 	                                         * as redwood has it (board/bt_wcn6750.c, board/bt_host.c) */
 	HAKIOS_HAS_TOUCH_SYNAPTICS_TCM = 1u << 23, /* a Synaptics TCM controller (e.g. S3908) on I2C, wired as touch-i2c { }
 	                                         * says (board/synaptics_tcm.c) */
+	HAKIOS_HAS_HAPTIC_AW8697   = 1u << 24,  /* an Awinic AW8697 vibration motor driver (board/haptic.c) */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 };
 
