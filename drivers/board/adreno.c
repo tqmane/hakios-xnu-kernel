@@ -2808,14 +2808,26 @@ step_core_start(void)
 	put(&gpu, "cp_ahb_cntl", CP_AHB_CNTL, 1);
 	/*
 	 * How textures in the GPU's own tiled and compressed layouts are laid out in memory (Linux's
-	 * a6xx_calc_ubwc_config, a6xx_set_ubwc_config for this GPU: highest bank bit 14, and the
-	 * rest as below); Mesa is told the same (hakios_gpu_parameter()).
+	 * a6xx_calc_ubwc_config, a6xx_set_ubwc_config): program highest bank bit from the board profile
+	 * (SM7325: 14 -> hbb_lo=1, hbb_hi=0; SM8350/A660: 16 -> hbb_lo=3, hbb_hi=0) so the protected
+	 * hardware registers match hakios_gpu_parameter(HIGHEST_BANK_BIT).
 	 */
-	put(&gpu, "rb_nc_mode_cntl", GPU_WORD(0x8e08), 1u << 11 | 1u << 4 | 1u << 1);
-	put(&gpu, "tpl1_nc_mode_cntl", GPU_WORD(0xb604), 1u << 1);
-	put(&gpu, "sp_nc_mode_cntl", GPU_WORD(0xae02), 2u << 4 | 1u << 1);
-	put(&gpu, "uche_mode_cntl", GPU_WORD(0x0e01), 1u << 21);
-	put(&gpu, "rbbm_nc_mode_cntl", GPU_WORD(0x0534), 1);
+	{
+		uint32_t hbb = gpu_profile ? gpu_profile->highest_bank_bit : 14;
+		uint32_t hbb_enc = hbb >= 13 ? hbb - 13 : 1;
+		uint32_t hbb_lo = hbb_enc & 3u;
+		uint32_t hbb_hi = (hbb_enc >> 2) & 1u;
+		static const uint32_t bicubic[5] = { 0, 0x3fe05ff4, 0x3fa0ebee, 0x3f5193ed, 0x3f0243f0 };
+
+		put(&gpu, "rb_nc_mode_cntl", GPU_WORD(0x8e08), 1u << 11 | hbb_hi << 10 | 1u << 4 | hbb_lo << 1);
+		put(&gpu, "tpl1_nc_mode_cntl", GPU_WORD(0xb604), hbb_hi << 4 | hbb_lo << 1);
+		put(&gpu, "sp_nc_mode_cntl", GPU_WORD(0xae02), hbb_hi << 10 | 2u << 4 | hbb_lo << 1);
+		put(&gpu, "uche_mode_cntl", GPU_WORD(0x0e01), hbb_hi << 23 | hbb_lo << 21);
+		put(&gpu, "rbbm_nc_mode_cntl", GPU_WORD(0x0534), 1);
+		for (unsigned i = 0; i < 5; i++) {
+			put(&gpu, "tpl1_bicubic_weights_table", GPU_WORD(0xb608 + i), bicubic[i]);
+		}
+	}
 	put(&gpu, "rbbm_perfctr_cntl", RBBM_PERFCTR_CNTL, 1);
 	put(&gpu, "rbbm_interface_hang_int_cntl", RBBM_INTERFACE_HANG_INT_CNTL, 1u << 30 | (gpu_profile ? gpu_profile->hang_cycles : 0x1fffff));
 	put(&gpu, "uche_client_pf", UCHE_CLIENT_PF, 1u << 7 | 1);

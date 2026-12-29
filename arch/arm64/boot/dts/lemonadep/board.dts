@@ -45,6 +45,7 @@
 		gmem-kb = <1536>;
 		primitive-fifo = <0x00300000>;
 		hang-cycles = <0xcfffff>;
+		uche-cmdq-config = <0x66906>;
 		speed-fuse = <0x17b>;
 		gaming-fuse = <0x17b>;
 		highest-bank-bit = <16>;
