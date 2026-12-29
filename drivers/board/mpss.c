@@ -1348,6 +1348,10 @@ step_mailbox(void)
 #define SCM_THREE_VALUES        3
 #define SCM_VALUE_AND_BUFFER    (2 | 2 << 6)
 #define SCM_INTERRUPTED         1
+#define SCM_BUSY                (-12)
+#define SCM_RESUMES_MOST        (1u << 20)
+#define SCM_BUSY_TRIES          20
+#define SCM_BUSY_WAIT_MS        30
 
 static LCK_MTX_DECLARE(dsp_lock, &mpss_lock_group);     /* the DSP being started or stopped */
 static bool rails_asked;                /* our request for its rails stands (until it asks for its own, or is shut down) */
@@ -1367,24 +1371,39 @@ scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uin
 	    second, third);
 	snprintf(last_write, sizeof(last_write), "step %u asked TrustZone %#llx(%#llx, %#llx)", step, function, first, second);
 #if defined(__arm64__) || defined(__aarch64__)            /* (a host test has no TrustZone: never answered, as below) */
-	for (int i = 0; i < 100; i++) {
-		register uint64_t x0 __asm__("x0") = i == 0 ? function : SCM_INTERRUPTED;
-		register uint64_t x1 __asm__("x1") = arguments;
-		register uint64_t x2 __asm__("x2") = first;
-		register uint64_t x3 __asm__("x3") = second;
-		register uint64_t x4 __asm__("x4") = third;
-		register uint64_t x5 __asm__("x5") = fourth;
-		register uint64_t x6 __asm__("x6") = session;
-		register uint64_t x7 __asm__("x7") = 0;
-
-		__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3), "+r" (x4), "+r" (x5), "+r" (x6),
-		    "+r" (x7) : : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
-		session = x6;
-		if (x0 != SCM_INTERRUPTED) {
-			printf("mpss: %u: TrustZone returns %d, answer %#llx\n", step, (int32_t)x0, x1);
-			*answer = x1;
-			return (int32_t)x0;
+	for (int tries = 0; tries < SCM_BUSY_TRIES; tries++) {
+		if (tries != 0) {
+			delay_for_interval(SCM_BUSY_WAIT_MS, NSEC_PER_MSEC);
 		}
+		session = 0;
+		for (uint32_t i = 0; i < SCM_RESUMES_MOST; i++) {
+			register uint64_t x0 __asm__("x0") = i == 0 ? function : SCM_INTERRUPTED;
+			register uint64_t x1 __asm__("x1") = arguments;
+			register uint64_t x2 __asm__("x2") = first;
+			register uint64_t x3 __asm__("x3") = second;
+			register uint64_t x4 __asm__("x4") = third;
+			register uint64_t x5 __asm__("x5") = fourth;
+			register uint64_t x6 __asm__("x6") = session;
+			register uint64_t x7 __asm__("x7") = 0;
+
+			__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3), "+r" (x4), "+r" (x5), "+r" (x6),
+			    "+r" (x7) : : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+			session = x6;
+			if (x0 != SCM_INTERRUPTED) {
+				int32_t status = (int32_t)x0;
+
+				if (status == SCM_BUSY && !leaving && tries + 1 < SCM_BUSY_TRIES) {
+					break;
+				}
+				printf("mpss: %u: TrustZone returns %d, answer %#llx\n", step, status, x1);
+				*answer = x1;
+				return status;
+			}
+		}
+		if (session == 0 && tries + 1 < SCM_BUSY_TRIES && !leaving) {
+			continue;
+		}
+		break;
 	}
 #else
 	(void)arguments, (void)fourth, (void)session;
@@ -3917,6 +3936,7 @@ rmtfs_share(bool in)
 	vm_offset_t memory = 0;
 	uint64_t answer = ~0ull, pa;
 	unsigned sources, destinations;
+	bool no_nav = option("modem_no_nav") || hakios_board_has(HAKIOS_HAS_MODEM_SM8350);
 	int32_t result;
 
 	if (rmtfs_buffer == 0 || rmtfs_shared == in) {
@@ -3937,12 +3957,12 @@ rmtfs_share(bool in)
 		page->destinations[1].permission = VM_PERM_RW;
 		page->destinations[2].vmid = VMID_NAV;
 		page->destinations[2].permission = VM_PERM_RW;
-		destinations = option("modem_no_nav") ? 2 : 3;
+		destinations = no_nav ? 2 : 3;
 	} else {
 		page->sources[0] = VMID_HLOS;
 		page->sources[1] = VMID_MSS_MSA;
 		page->sources[2] = VMID_NAV;
-		sources = option("modem_no_nav") ? 2 : 3;
+		sources = no_nav ? 2 : 3;
 		page->destinations[0].vmid = VMID_HLOS;
 		page->destinations[0].permission = VM_PERM_RW;
 		destinations = 1;
