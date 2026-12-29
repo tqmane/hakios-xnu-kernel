@@ -2879,7 +2879,8 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 
 		if (good) {
 			uint32_t pct_hundredths = (battmgr_sm8350 && capacity <= 100u) ? capacity * 100u : capacity;
-			int32_t temp_hundredths = (battmgr_sm8350 && temp > 0u && temp < 1000u) ? (int32_t)(temp * 10u) : (int32_t)temp;
+			int32_t temp_hundredths = (battmgr_sm8350 && temp > 0u && temp < 100u) ? (int32_t)(temp * 100u) :
+			    (battmgr_sm8350 && temp >= 100u && temp < 1000u) ? (int32_t)(temp * 10u) : (int32_t)temp;
 
 			/* (what may be missing without harm, and the capacities and the cycles only now and then: they hardly change) */
 			(void)battmgr_get(BATTMGR_BATTERY_GET, prop_chg_counter, &charge);

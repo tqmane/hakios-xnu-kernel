@@ -10,7 +10,7 @@
 
 	features = "buttons-pmic", "touch-synaptics-tcm", "gpu-a660",
 	           "cpufreq-epss", "ddr-rpmh", "display-scan",
-	           "adsp", "mic-wcd938x", "bluetooth-wcn-uart";
+	           "adsp", "mic-wcd938x", "torch-pm8350c", "bluetooth-wcn-uart";
 
 	// Panel: qcom,mdss_dsi_samsung_amb670yf01_dsc_cmd (1440x3216 DSC command mode).
 	// DCS 0x51 is 2-byte MSB-first (e.g. `51 07 ff` = normal max 2047) per live FDT.
@@ -99,6 +99,11 @@
 		codec-reset = <88>;              // wcd938x_reset_active (TLMM gpio88)
 	};
 
+	torch {
+		flash = <0x2ee>;                 // PM8350C qcom,flash_led@ee00
+		alarm = <0x20a>;                 // PM8350C qcom,temp-alarm@a00
+	};
+
 	// QCA6490 / WCN6855 Bluetooth on QUPv3 SE18 (qupv3_wrap2_s4, 0x890000), TLMM BT_EN GPIO 65.
 	// Safe by default: bt=0 touches nothing; test bt=-1 (inspect) -> bt=1 (power + ID) -> bt=2 (Darwin).
 	bluetooth {
@@ -114,6 +119,9 @@
 		sw-ctrl = <153>;
 		supplies = "smpb11", "smpc1", "smpb12", "ldoe7";
 		supply-mv = <950 1880 1350 2800>;
+		firmware = "fw";
+		rampatch = "hpbtfw10.tlv";
+		nvm = "hpnv10.bin";
 	};
 
 	boot {

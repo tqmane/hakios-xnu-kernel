@@ -636,8 +636,16 @@ static void
 uart_stop_rx(void)
 {
 	wr(SE(0x634), 1u << 2);         /* S_CMD_CTRL: cancel */
-	bt_wait_us(2000);
-	for (unsigned i = 0; i < 64 && (rd(SE(0x804)) & 0x1ffffff); i++) {
+	for (unsigned i = 0; i < 1000 && !(rd(SE(0x640)) & (1u << 4)); i++) {
+		bt_wait_us(10);
+	}
+	if (rd(SE(0x40)) & (1u << 12)) {
+		wr(SE(0x634), 1u << 1); /* S_CMD_CTRL: abort */
+		for (unsigned i = 0; i < 1000 && !(rd(SE(0x640)) & (1u << 5)); i++) {
+			bt_wait_us(10);
+		}
+	}
+	for (unsigned i = 0; i < 256 && (rd(SE(0x804)) & 0x1ffffff); i++) {
 		(void)rd(SE(0x780));
 	}
 	wr(SE(0x648), 0xffffffff);
@@ -689,9 +697,9 @@ version_event(const uint8_t *event, unsigned length)
 	/* btqca EDL response: command response 0, patch/app version response 0x19/2. */
 	if (length >= 5 && event[1] == 0xff && event[3] == 0 && (event[4] == 2 || event[4] == 0x19)) {
 		offset = 5;
-	} else if (length >= 7 && event[1] == 0x0e && event[4] == 0 && event[5] == 0xfc && event[6] == 0) {
-		/* Modern command-complete response: status followed by qca_btsoc_version. */
-		offset = 7;
+	} else if (length >= 9 && event[1] == 0x0e && event[4] == 0 && event[5] == 0xfc && event[6] == 0) {
+		/* Modern command-complete response: some chips (QCA6490/Hastings) include sub-event 0x19 + 0x0c before qca_btsoc_version. */
+		offset = (event[7] == 0x19 && length >= 21) ? 9 : 7;
 	} else {
 		return false;
 	}
@@ -755,7 +763,7 @@ static bool
 wait_event(bool version)
 {
 	uint8_t event[258];
-	uint64_t deadline = now_us() + (version ? 1000000ull : 500000ull);
+	uint64_t deadline = now_us() + (version ? 1000000ull : 2000000ull);
 	static const uint8_t reset[] = { 4, 0x0e, 4, 1, 3, 0x0c, 0 };
 
 	/* A peer flooding unrelated events cannot extend the deadline or the event budget. */
@@ -773,7 +781,7 @@ wait_event(bool version)
 		}
 	}
 	hakios_say("bt-uart: %s response timed out (%u ms/event budget)\n", version ? "getver" : "reset",
-	    version ? 1000u : 500u);
+	    version ? 1000u : 2000u);
 	return false;
 }
 
@@ -1055,6 +1063,7 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 			goto failed;
 		}
 		uart_stop_rx();
+		wr(SE(0x618), 0xffffffff);
 		wr(SE(0x630), START);
 		uart_state("after BT_EN high");
 		{
