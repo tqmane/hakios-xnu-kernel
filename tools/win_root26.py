@@ -118,6 +118,9 @@ def write_root_manifest(tree: pathlib.Path, manifest_path: pathlib.Path) -> None
             )
             mode = '100755' if is_exec else '100644'
             lines.append(f'{mode}\t0\t0\t{rel}')
+    if (tree / 'lib' / 'ArcturusEngine.bundle').is_dir() and not (tree / 'lib' / 'HakiosMetal.bundle').exists():
+        lines.append('120755\t0\t0\tlib/HakiosMetal.bundle\tArcturusEngine.bundle')
+    lines.sort(key=lambda s: s.split('\t', 4)[3])
     manifest_path.write_text('\n'.join(lines) + '\n', encoding='utf-8', newline='\n')
 
 
