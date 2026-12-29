@@ -11,6 +11,7 @@
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
 #include <sys/board/bt.h>
 #include <sys/board/input.h>
 #include <sys/errno.h>
@@ -714,6 +715,40 @@ version_event(const uint8_t *event, unsigned length)
 	return true;
 }
 
+/*
+ * Qualcomm's in-band sleep (hci_qca.c), one byte each between packets: the controller's SLEEP_IND (0xfe) says its side
+ * of the line goes to sleep; to send again it says WAKE_IND (0xfd) and waits for the host's WAKE_ACK (0xfc). The patch
+ * may speak it whatever NVM tag 17 says. Answer WAKE_IND and skip all three without ever sending SLEEP_IND ourselves.
+ */
+#define IBS_SLEEP_IND           0xfe
+#define IBS_WAKE_IND            0xfd
+#define IBS_WAKE_ACK            0xfc
+static unsigned ibs_sleeps, ibs_wakes, acl_other_said;
+
+static bool
+in_band_sleep(uint8_t byte)
+{
+	static const uint8_t ack = IBS_WAKE_ACK;
+
+	switch (byte) {
+	case IBS_SLEEP_IND:
+		if (ibs_sleeps++ < 3 || ibs_sleeps % 1000 == 0) {
+			hakios_say("bt-uart: controller SLEEP_IND (%u so far, %u WAKE_INDs answered)\n", ibs_sleeps, ibs_wakes);
+		}
+		return true;
+	case IBS_WAKE_IND:
+		ibs_wakes++;
+		if (!transmit(&ack, 1)) {
+			hakios_say("bt-uart: WAKE_ACK to controller WAKE_IND failed to send\n");
+		}
+		return true;
+	case IBS_WAKE_ACK:
+		return true;
+	default:
+		return false;
+	}
+}
+
 /* One H4 event from the controller by DEADLINE, into EVENT (258 bytes), logged when SAID: its length; 0 when none
  * came in time; -1 when what came is not an event. */
 static int
@@ -721,11 +756,37 @@ receive_event(uint8_t *event, uint64_t deadline, bool said)
 {
 	unsigned length = 3;
 
-	for (unsigned i = 0; i < length; i++) {
-		if (!receive_byte(&event[i], deadline)) {
+	for (;;) {
+		if (!receive_byte(&event[0], deadline)) {
 			return 0;
 		}
-		if (i == 0 && event[0] != 4) {
+		if (in_band_sleep(event[0])) {
+			continue;
+		}
+		if (event[0] == BT_H4_ACL) {
+			uint8_t hdr[4], discard;
+			uint16_t handle;
+			unsigned plen, drop;
+
+			for (unsigned j = 0; j < 4; j++) {
+				if (!receive_byte(&hdr[j], deadline)) {
+					return 0;
+				}
+			}
+			handle = (uint16_t)(hdr[0] | ((hdr[1] & 0x0f) << 8));
+			plen = (unsigned)hdr[2] | ((unsigned)hdr[3] << 8);
+			if (handle != 0x2edc && acl_other_said++ < 4) {
+				hakios_say("bt-uart: skipping ACL packet handle %#x len %u while waiting for event\n", handle, plen);
+			}
+			drop = plen > 1024u ? 1024u : plen;
+			for (unsigned j = 0; j < drop; j++) {
+				if (!receive_byte(&discard, deadline)) {
+					return 0;
+				}
+			}
+			continue;
+		}
+		if (event[0] != 4) {
 			uint8_t extra[16];
 			unsigned n = 0;
 			uint64_t drain_end = now_us() + 50000;
@@ -741,6 +802,12 @@ receive_event(uint8_t *event, uint64_t deadline, bool said)
 			}
 			hakios_say("bt-uart: unexpected H4 packet type %#x (raw %u bytes: %s)\n", event[0], n, line);
 			return -1;
+		}
+		break;
+	}
+	for (unsigned i = 1; i < length; i++) {
+		if (!receive_byte(&event[i], deadline)) {
+			return 0;
 		}
 		if (i == 2) {
 			length += event[2];
@@ -814,6 +881,112 @@ wait_segment(uint32_t number)
 	return false;
 }
 
+/* Darwin's address for the controller: /chosen mac-address-bluetooth0 if non-zero, else a local unicast fallback. */
+static void
+darwin_address(uint8_t address[6])
+{
+	static const uint8_t fallback[6] = { 0x02, 0x83, 0x50, 0x64, 0x90, 0x01 };
+	DTEntry chosen;
+	const void *value;
+	unsigned int size;
+
+	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
+	    SecureDTGetProperty(chosen, "mac-address-bluetooth0", &value, &size) == kSuccess && size >= 6) {
+		memcpy(address, value, 6);
+		if ((address[0] | address[1] | address[2] | address[3] | address[4] | address[5]) != 0) {
+			return;
+		}
+	}
+	memcpy(address, fallback, 6);
+}
+
+static uint8_t nvm_buf[16384];
+
+/* Fit a Qualcomm TLV NVM copy for 115200 baud with IBS off, deep sleep off, Wi-Fi 5 GHz bit cleared, and ADDRESS. */
+static int
+nvm_fit(uint8_t *nvm, uint32_t size, const uint8_t address[6], char *said, unsigned room)
+{
+	uint32_t word, length, at = 4, i = 0;
+	int changed = 0;
+	unsigned used = 0;
+
+	if (said != NULL && room != 0) {
+		said[0] = 0;
+	}
+	if (nvm == NULL || size < 4) {
+		return -1;
+	}
+	word = bt_qca_le32(nvm);
+	length = word >> 8;
+	if ((word & 0xff) == 4) {
+		if (size < 8) {
+			return -1;
+		}
+		word = bt_qca_le32(nvm + 4);
+		length = word >> 8;
+		at = 8;
+	}
+	if ((word & 0xff) != 2 || length > size - at) {
+		return -1;
+	}
+	while (i + 12 <= length) {
+		uint8_t *tag = nvm + at + i;
+		uint16_t id = (uint16_t)(tag[0] | (tag[1] << 8));
+		uint16_t n = (uint16_t)(tag[2] | (tag[3] << 8));
+		uint8_t *data = tag + 12;
+
+		if (i + 12 + n > length) {
+			return -1;
+		}
+		if (id == 17 && n >= 2) {
+			uint8_t before0 = data[0], before1 = data[1];
+
+			data[0] &= (uint8_t)~0x80;      /* in-band sleep off */
+			data[1] = 0;                    /* BT_QCA_BAUD_115200 */
+			if (data[0] != before0 || data[1] != before1) {
+				changed++;
+			}
+			if (said != NULL && used < room) {
+				used += (unsigned)snprintf(said + used, room - used, "tag 17 (transport) %02x %02x -> %02x %02x; ",
+				    before0, before1, data[0], data[1]);
+			}
+		} else if (id == 27 && n >= 1) {
+			uint8_t before = data[0];
+
+			data[0] &= (uint8_t)~0x01;      /* deep sleep off */
+			changed += data[0] != before;
+			if (said != NULL && used < room) {
+				used += (unsigned)snprintf(said + used, room - used, "tag 27 (deep sleep) %02x -> %02x; ",
+				    before, data[0]);
+			}
+		} else if (id == 161 && n >= 4) {
+			uint32_t before = bt_qca_le32(data), after = before & ~(1u << 17);
+
+			data[2] &= (uint8_t)~(1u << 1); /* bit 17: Wi-Fi 5 GHz coexistence */
+			changed += after != before;
+			if (said != NULL && used < room) {
+				used += (unsigned)snprintf(said + used, room - used, "tag 161 %#x -> %#x; ", before, after);
+			}
+		} else if (id == 2 && n == 6 && address != NULL) {
+			uint8_t before[6];
+
+			memcpy(before, data, 6);
+			for (unsigned k = 0; k < 6; k++) {
+				data[k] = address[5 - k]; /* NVM stores BD_ADDR least significant byte first */
+			}
+			changed += memcmp(before, data, 6) != 0;
+			if (said != NULL && used < room) {
+				used += (unsigned)snprintf(said + used, room - used,
+				    "tag 2 (address) %02x:%02x:%02x:%02x:%02x:%02x -> %02x:%02x:%02x:%02x:%02x:%02x; ",
+				    before[5], before[4], before[3], before[2], before[1], before[0],
+				    address[0], address[1], address[2], address[3], address[4], address[5]);
+			}
+		}
+		i += 12 + n;
+	}
+	return changed;
+}
+
 /* The file NAME of the board's firmware directory sent to the controller, in segments: true when all were taken */
 static bool
 download(const char *name)
@@ -821,6 +994,7 @@ download(const char *name)
 	const char *directory = W->firmware != NULL ? W->firmware : "fw";
 	uint64_t size = 0;
 	const uint8_t *data = hakios_image_file(directory, name, &size, NULL);
+	const uint8_t *send_data;
 	static uint8_t command[BT_QCA_COMMAND_MOST];
 	struct bt_qca_file f;
 	uint32_t count;
@@ -835,12 +1009,33 @@ download(const char *name)
 		hakios_say("bt-uart: /%s/%s (%llu bytes) is neither a TLV file nor an ELF one\n", directory, name, (unsigned long long)size);
 		return false;
 	}
+	send_data = data;
+	if (f.kind == BT_QCA_NVM) {
+		uint8_t addr[6];
+		char said[256];
+		int changed;
+
+		if (size > sizeof(nvm_buf)) {
+			hakios_say("bt-uart: /%s/%s (%llu bytes) exceeds %u-byte NVM buffer\n",
+			    directory, name, (unsigned long long)size, (unsigned)sizeof(nvm_buf));
+			return false;
+		}
+		memcpy(nvm_buf, data, (size_t)size);
+		darwin_address(addr);
+		changed = nvm_fit(nvm_buf, (uint32_t)size, addr, said, sizeof(said));
+		if (changed < 0) {
+			hakios_say("bt-uart: /%s/%s is not a TLV NVM layout this driver understands\n", directory, name);
+			return false;
+		}
+		hakios_say("bt-uart: /%s/%s made fit for 115200: %d tags changed: %s\n", directory, name, changed, said);
+		send_data = nvm_buf;
+	}
 	count = bt_qca_segments((uint32_t)size);
 	hakios_say("bt-uart: sending /%s/%s: %s, %llu bytes in %u segments (download mode %u, product %#x, ROM build %#x, "
 	    "patch %#x)\n", directory, name, f.kind == BT_QCA_PATCH ? "a TLV patch" : f.kind == BT_QCA_NVM ? "a TLV configuration" :
 	    "an ELF patch", (unsigned long long)size, count, f.mode, f.product, f.rom_build, f.patch_version);
 	for (uint32_t i = 0; i < count; i++) {
-		unsigned n = bt_qca_segment(command, sizeof(command), data, (uint32_t)size, i);
+		unsigned n = bt_qca_segment(command, sizeof(command), send_data, (uint32_t)size, i);
 
 		if (n == 0 || !transmit(command, n)) {
 			hakios_say("bt-uart: segment %u of /%s/%s not sent\n", i, directory, name);
@@ -854,15 +1049,43 @@ download(const char *name)
 	return true;
 }
 
-/* The patch, then the configuration, then HCI_Reset, after which the controller runs what it was given */
+/* The patch, then the configuration, logging off, then HCI_Reset, after which the controller runs what it was given */
 static bool
 firmware(void)
 {
+	static const uint8_t log_off[] = { 1, 0x17, 0xfc, 2, 0x14, 0x00 };
 	static const uint8_t reset[] = { 1, 3, 0x0c, 0 };
+	uint8_t event[258];
+	uint64_t deadline;
+	bool log_acked = false;
 
-	if (!download(W->rampatch) || (W->nvm != NULL && !download(W->nvm))) {
+	if (!download(W->rampatch)) {
 		return false;
 	}
+	if (W->nvm != NULL) {
+		sleep_ms(10);
+		if (!download(W->nvm)) {
+			return false;
+		}
+	}
+	if (transmit(log_off, sizeof(log_off))) {
+		deadline = now_us() + 500000ull;
+		for (unsigned n = 0; n < 16; n++) {
+			int len = receive_event(event, deadline, true);
+
+			if (len <= 0) {
+				break;
+			}
+			if (len >= 6 && event[1] == 0x0e && event[4] == 0x17 && event[5] == 0xfc) {
+				log_acked = true;
+				break;
+			}
+		}
+	}
+	if (!log_acked) {
+		hakios_say("bt-uart: controller logging-off command not acknowledged (continuing)\n");
+	}
+	sleep_ms(20);
 	hakios_say("bt-uart: sending HCI_Reset after the firmware\n");
 	return transmit(reset, sizeof(reset)) && wait_event(false);
 }
@@ -980,9 +1203,11 @@ controller_receive(uint8_t *h4, unsigned room, unsigned wait_ms)
 	uint64_t deadline = now_us() + wait_ms * 1000ull;
 	unsigned have = 0, length = 0, header;
 
-	if (room < 5 || !receive_byte(&h4[0], deadline)) {
-		return 0;
-	}
+	do {
+		if (room < 5 || !receive_byte(&h4[0], deadline)) {
+			return 0;
+		}
+	} while (in_band_sleep(h4[0]));
 	have = 1;
 	/* (what a controller sends: ACL 2, SCO 3, an event 4, ISO 5; its header has the length) */
 	header = h4[0] == BT_H4_EVENT ? 3 : h4[0] == BT_H4_SCO ? 4 : h4[0] == BT_H4_ACL || h4[0] == BT_H4_ISO ? 5 : 0;
