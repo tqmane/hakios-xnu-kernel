@@ -2,24 +2,33 @@
 /*
  * SM8350 PCIe0 RC + QMP PHY + QCA6490 Wi-Fi Stage 1 bring-up (OnePlus 9 Pro / LE2120).
  *
- * Gated on boot-arg `wifi_pcie=1..6` (default 0 = complete no-op):
+ * Gated on boot-arg `wifi_pcie=1..9` (default 0 = complete no-op):
  *   1  Map MMIO, resolve RPMh VRM/ARC resources, log initial GDSC/vote/GPIO state
  *   2  Configure GPIOs, enable QCA6490 VRM rails via RPMh, raise WLAN_EN
  *   3  Enable gcc_pcie_0_gdsc, PCIe0 clocks, pulse BCRs, program PARF
  *   4  Run 75-entry QMP PHY init sequence, enable pipe clock, wait for PHY READY
  *   5  Deassert PERST#, program iATU0 + DWC RC, enable LTSSM, wait for LINK UP
- *   6  Poll EP config space (17cb:1103), assign BAR0, program iATU1, read MHI/BHI
+ *   6  Poll EP config space (17cb:1103), assign BAR0, read MHI/BHI/SOC_HW_VER/MSI caps
+ *   7  Program PARF BDF-to-SID, APPS SMMU (0x1c00/0x1c01), 10 MiB DMA pool, load FW
+ *   8  BHI SBL upload -> MHI READY/M0 -> BHIe full FW upload -> EE=AMSS (Mission Mode)
+ *   9  Start MHI IPCR channels 20/21, send QRTR v1 HELLO, dump replies/services
+ *
+ * Optional boot-args:
+ *   wifi_pcie_msi=1  Program EP MSI capability to dummy IOVA page after SMMU setup
+ *   wifi_fw_v2=1     Force amss20.bin (override SOC_HW_VERSION major check)
+ *   wifi_fw_v1=1     Force amss.bin   (override SOC_HW_VERSION major check)
  *
  * Hardware addresses, clocks, resets, supplies, GPIOs, and the 75-entry QMP PHY
  * sequence come from the phone's live FDT and the Lahaina kernel sources
- * (gcc-lahaina.c, pinctrl-lahaina.c, pci-msm.c). No SMMU/DMA/firmware download
- * is performed in Stage 1.
+ * (gcc-lahaina.c, pinctrl-lahaina.c, pci-msm.c, mhi_boot.c, cnss2/pci.c).
  */
 #include <kern/clock.h>
+#include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
+#include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -28,13 +37,52 @@
 #include <sys/systm.h>
 #include <sys/vnode.h>
 #include <sys/vnode_internal.h>
+#include <vm/vm_kern.h>
+#include <vm/vm_kern_xnu.h>
 
 #include "board.h"
 #include "cmd_db.h"
 #include "kernel.h"
 #define HAKIOS_MMIO_SYNC
 #include "mmio.h"
+#include "qrtr_frame.h"
+#include "smmu.h"
 #include "time.h"
+
+extern uint64_t kvtophys(vm_offset_t va);
+extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
+extern lck_mtx_t hakios_smmu_lock;
+extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+
+/* Dedicated exact 32-bit MMIO accessors for APPS SMMU (Gunyah EL2 hypervisor trap). */
+static uint32_t __attribute__((noinline))
+smmu_rd(vm_offset_t addr)
+{
+	uint32_t val;
+
+	__asm__ volatile ("ldr %w0, [%1]" : "=r" (val) : "r" (addr) : "memory");
+	return val;
+}
+
+static void __attribute__((noinline))
+smmu_wr(vm_offset_t addr, uint32_t val)
+{
+	__asm__ volatile ("str %w0, [%1]" : : "r" (val), "r" (addr) : "memory");
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+static void
+dcache_civac(vm_offset_t va, size_t len)
+{
+	vm_offset_t p = va & ~(vm_offset_t)63u;
+	vm_offset_t end = va + len;
+
+	while (p < end) {
+		__asm__ volatile ("dc civac, %0" : : "r" (p) : "memory");
+		p += 64u;
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
 
 static volatile bool quiescing;
 static volatile bool stopping;
@@ -108,7 +156,52 @@ static vm_offset_t tlmm;
 #define PARF_DBI_BASE_ADDR              0x0350u
 #define PARF_SLV_ADDR_SPACE_SIZE        0x0358u
 #define PARF_DEVICE_TYPE                0x1000u
+#define PARF_BDF_TO_SID_TABLE_N         0x2000u
 #define PARF_BDF_TO_SID_CFG             0x2c00u
+#define PCIE0_SMMU_SID_RC               0x1c00u
+#define PCIE0_SMMU_SID_EP               0x1c01u
+
+/* APPS SMMU (SMMUv2, Gunyah-trapped). */
+#define APPS_SMMU_PHYS                  0x15000000UL
+#define SMMU_SGFSYNR0                   0x050u
+#define SMMU_SCTLR_ON                   (1u << 0 | 1u << 1 | 1u << 2 | 1u << 5 | 1u << 8 | 1u << 12)
+#define SMMU_PTE_NC                     (3ull | (0ull << 2) | (1ull << 6) | (2ull << 8) | (1ull << 10) | (1ull << 11))
+
+/* Contiguous IOVA pool inside cnss_pci_iommu_group (0xa0000000..0xafffffff). */
+#define WIFI_IOVA_BASE                  0xa0000000ULL
+#define WIFI_IOVA_LIMIT                 0xafffffffULL
+#define WIFI_CHUNK_BYTES                (512u * 1024u)
+#define WIFI_POOL_CHUNKS                20u
+#define WIFI_POOL_BYTES                 (WIFI_POOL_CHUNKS * WIFI_CHUNK_BYTES) /* 10 MiB */
+#define WIFI_L3_TABLES                  5u                                    /* 5 * 2 MiB = 10 MiB */
+
+#define OFF_SBL_BUF                     0x000000u
+#define OFF_MHI_BASE                    0x080000u
+#define OFF_CHAN_CTXT                   (OFF_MHI_BASE + 0x0000u)  /* 128 * 44 B = 5632 B (8 KiB) */
+#define OFF_ER_CTXT                     (OFF_MHI_BASE + 0x2000u)  /* 3 * 44 B */
+#define OFF_CMD_CTXT                    (OFF_MHI_BASE + 0x3000u)  /* 1 * 44 B */
+#define OFF_CMD_RING                    (OFF_MHI_BASE + 0x4000u)  /* 128 * 16 B = 2048 B */
+#define OFF_ER0_RING                    (OFF_MHI_BASE + 0x5000u)  /* 32 * 16 B = 512 B */
+#define OFF_ER1_RING                    (OFF_MHI_BASE + 0x6000u)  /* 256 * 16 B = 4096 B */
+#define OFF_ER2_RING                    (OFF_MHI_BASE + 0x7000u)  /* 32 * 16 B = 512 B */
+#define OFF_CH20_RING                   (OFF_MHI_BASE + 0x8000u)  /* 32 * 16 B = 512 B (OUTBOUND) */
+#define OFF_CH21_RING                   (OFF_MHI_BASE + 0x9000u)  /* 32 * 16 B = 512 B (INBOUND) */
+#define OFF_BHI_VEC                     (OFF_MHI_BASE + 0xa000u)  /* 32 * 16 B = 512 B */
+#define OFF_DUMMY_MSI                   (OFF_MHI_BASE + 0xb000u)  /* 4 KiB */
+#define OFF_CH20_TX_BUF                 (OFF_MHI_BASE + 0x10000u) /* 8 * 4 KiB */
+#define OFF_CH21_RX_BUF                 (OFF_MHI_BASE + 0x18000u) /* 8 * 4 KiB */
+#define OFF_BHIE_SEG_BASE               0x100000u                 /* 16 * 512 KiB = 8 MiB */
+#define WIFI_MAX_FW_BYTES               (16u * WIFI_CHUNK_BYTES)
+#define WIFI_SBL_MAX_BYTES              WIFI_CHUNK_BYTES
+#define WIFI_SEG_BYTES                  WIFI_CHUNK_BYTES
+#define WIFI_CHAN_CTXT_COUNT            128u
+#define WIFI_CMD_RING_ELS               128u
+#define WIFI_ER0_RING_ELS               32u
+#define WIFI_ER1_RING_ELS               256u
+#define WIFI_ER2_RING_ELS               32u
+#define WIFI_IPCR_RING_ELS              32u
+#define WIFI_IPCR_BUFS                  8u
+#define WIFI_IPCR_BUF_SIZE              4096u
 
 #define PHY_PHYS                        0x01c06000UL
 #define PHY_SIZE                        0x00002000UL
@@ -146,22 +239,121 @@ static vm_offset_t tlmm;
 #define BAR0_WIN_PHYS                   0x60400000UL
 #define BAR0_WIN_SIZE                   0x00200000UL
 
-/* MHI & BHI register offsets inside BAR0. */
+/* MHI, BHI, and BHIe register offsets inside BAR0. */
 #define MHI_MHIREGLEN                   0x000u
 #define MHI_MHIVER                      0x008u
 #define MHI_MHICFG                      0x010u
 #define MHI_CHDBOFF                     0x018u
 #define MHI_ERDBOFF                     0x020u
 #define MHI_BHIOFF                      0x028u
+#define MHI_BHIEOFF                     0x02cu
 #define MHI_MHICTRL                     0x038u
 #define MHI_MHISTATUS                   0x048u
+#define MHI_CCABAP_LOWER                0x058u
+#define MHI_CCABAP_HIGHER               0x05cu
+#define MHI_ECABAP_LOWER                0x060u
+#define MHI_ECABAP_HIGHER               0x064u
+#define MHI_CRCBAP_LOWER                0x068u
+#define MHI_CRCBAP_HIGHER               0x06cu
+#define MHI_CRDB_LOWER                  0x070u
+#define MHI_CRDB_HIGHER                 0x074u
+#define MHI_CTRLBASE_LOWER              0x080u
+#define MHI_CTRLBASE_HIGHER             0x084u
+#define MHI_CTRLLIMIT_LOWER             0x088u
+#define MHI_CTRLLIMIT_HIGHER            0x08cu
+#define MHI_DATABASE_LOWER              0x098u
+#define MHI_DATABASE_HIGHER             0x09cu
+#define MHI_DATALIMIT_LOWER             0x0a0u
+#define MHI_DATALIMIT_HIGHER            0x0a4u
+#define MHI_SOC_HW_VERSION              0x224u
+
+#define MHI_DEV_WAKE_DB                 127u
+#define MHI_STATE_M0                    2u
+#define MHI_EE_PBL                      0u
+#define MHI_EE_SBL                      1u
+#define MHI_EE_AMSS                     2u
+#define MHI_ER_TYPE_VALID               1u
+#define MHI_CH_STATE_DISABLED           0u
+#define MHI_CH_STATE_ENABLED            1u
+#define MHI_BRSTMODE_DISABLE            2u
+#define MHI_CH_TYPE_OUTBOUND            1u
+#define MHI_CH_TYPE_INBOUND             2u
+#define MHI_CMD_TYPE_START              18u
+#define MHI_PKT_TYPE_TRANSFER           2u
+#define MHI_PKT_TYPE_STATE_CHANGE_EV    0x20u
+#define MHI_PKT_TYPE_CMD_COMPL_EV       0x21u
+#define MHI_PKT_TYPE_TX_EV              0x22u
+#define MHI_PKT_TYPE_EE_EV              0x40u
 
 #define BHI_VER_MIN                     0x000u
 #define BHI_VER_MAJ                     0x004u
+#define BHI_IMGADDR_LOW                 0x008u
+#define BHI_IMGADDR_HIGH                0x00cu
+#define BHI_IMGSIZE                     0x010u
+#define BHI_IMGTXDB                     0x018u
+#define BHI_INTVEC                      0x020u
 #define BHI_EXECENV                     0x028u
 #define BHI_STATUS                      0x02cu
 #define BHI_ERRCODE                     0x030u
+#define BHI_ERRDBG1                     0x034u
+#define BHI_ERRDBG2                     0x038u
+#define BHI_ERRDBG3                     0x03cu
 #define BHI_SERIALNU                    0x040u
+#define BHI_STATUS_SUCCESS              2u
+#define BHI_STATUS_ERROR                3u
+
+#define BHIE_TXVECADDR_LOW              0x02cu
+#define BHIE_TXVECADDR_HIGH             0x030u
+#define BHIE_TXVECSIZE                  0x034u
+#define BHIE_TXVECDB                    0x03cu
+#define BHIE_TXVECSTATUS                0x044u
+#define BHIE_TXVEC_XFER_COMPL           2u
+#define BHIE_TXVEC_ERROR                3u
+
+/* MHI contexts and descriptors (matching Linux mhi_internal.h, 44 / 16 bytes). */
+struct mhi_event_ctxt {
+	uint32_t cfg;       /* [7:0] rsvd, [15:8] intmodc, [31:16] intmodt */
+	uint32_t ertype;
+	uint32_t msivec;
+	uint64_t rbase;
+	uint64_t rlen;
+	uint64_t rp;
+	uint64_t wp;
+} __attribute__((packed, aligned(4)));
+
+struct mhi_chan_ctxt {
+	uint32_t cfg;       /* [7:0] chstate, [9:8] brstmode, [15:10] pollcfg */
+	uint32_t chtype;
+	uint32_t erindex;
+	uint64_t rbase;
+	uint64_t rlen;
+	uint64_t rp;
+	uint64_t wp;
+} __attribute__((packed, aligned(4)));
+
+struct mhi_cmd_ctxt {
+	uint32_t reserved[3];
+	uint64_t rbase;
+	uint64_t rlen;
+	uint64_t rp;
+	uint64_t wp;
+} __attribute__((packed, aligned(4)));
+
+struct mhi_tre {
+	uint64_t ptr;
+	uint32_t dword[2];
+};
+
+struct bhi_vec_entry {
+	uint64_t dma_addr;
+	uint64_t size;
+};
+
+_Static_assert(sizeof(struct mhi_event_ctxt) == 44, "mhi_event_ctxt must be 44 bytes");
+_Static_assert(sizeof(struct mhi_chan_ctxt) == 44, "mhi_chan_ctxt must be 44 bytes");
+_Static_assert(sizeof(struct mhi_cmd_ctxt) == 44, "mhi_cmd_ctxt must be 44 bytes");
+_Static_assert(sizeof(struct mhi_tre) == 16, "mhi_tre must be 16 bytes");
+_Static_assert(sizeof(struct bhi_vec_entry) == 16, "bhi_vec_entry must be 16 bytes");
 
 /* Verbatim 75-entry QMP PHY init sequence from LE2120 live FDT qcom,phy-sequence. */
 static const struct {
@@ -209,6 +401,7 @@ static LCK_MTX_DECLARE(state_lock, &pcie_lock_group);
 
 static vm_offset_t gcc_base, db_base, rsc_base, parf_base, phy_base;
 static vm_offset_t dm_base, iatu_base, conf_base, bar0_base;
+static vm_offset_t smmu_base, smmu_second_base, smmu_ctx_base;
 
 static uint32_t rail_addr[8];
 static bool rail_voted[8];
@@ -217,8 +410,27 @@ static uint32_t cx_lvl_addr;
 static uint32_t saved_gdscr, saved_gdsc_vote, saved_vote0, saved_vote2, saved_clkref;
 static uint32_t saved_pipe_src;
 static bool gdsc_touched, clocks_touched, phy_touched, pins_touched, parf_touched;
+static bool bdf_sid_programmed, smmu_on, mhi_started;
+static uint32_t smmu_match_rc, smmu_match_ep, smmu_ctx;
+static uint32_t smmu_old_smr_rc, smmu_old_s2cr_rc;
+static uint32_t smmu_old_smr_ep, smmu_old_s2cr_ep;
+static uint32_t smmu_old_sctlr;
+static vm_offset_t smmu_tables;
+static vm_offset_t pool_chunks[WIFI_POOL_CHUNKS];
+
+static uint32_t mhi_chdboff, mhi_erdboff, mhi_bhioff, mhi_bhieoff;
+static uint32_t soc_major_ver;
+static uint32_t msi_cap_off, msi_mmc;
+static bool msi_is_64;
+static const uint8_t *fw_data;
+static uint64_t fw_size;
+static bool fw_owned;
+static uint32_t er_rp_idx[3];
+static uint32_t cmd_wp_idx, ch20_wp_idx, ch21_wp_idx;
+
 static uint32_t bt_active;
 static uint32_t target_step;
+static uint32_t want_msi, force_fw_v1, force_fw_v2;
 static bool started;
 static bool torn_down;
 
@@ -349,6 +561,173 @@ iatu_program(unsigned region, uint32_t ctrl1, uint32_t lbar, uint32_t ubar,
 	wr(iatu_base + IATU_CTRL2(region), 0x80000000u);
 }
 
+static uint8_t
+pcie_crc8_msb(const uint8_t *data, unsigned len)
+{
+	uint8_t crc = 0;
+
+	for (unsigned i = 0; i < len; i++) {
+		crc ^= data[i];
+		for (int b = 0; b < 8; b++) {
+			crc = (crc & 0x80u) ? (uint8_t)((crc << 1) ^ 0x07u) : (uint8_t)(crc << 1);
+		}
+	}
+	return crc;
+}
+
+static vm_offset_t
+pool_va(uint32_t off)
+{
+	return pool_chunks[off / WIFI_CHUNK_BYTES] + (off % WIFI_CHUNK_BYTES);
+}
+
+static void
+smmu_check_fault(const char *when)
+{
+	uint32_t fsr, gf, far_lo, far_hi, fsynr0, gfsynr0, gfsynr1;
+
+	if (!smmu_on || smmu_base == 0 || smmu_ctx_base == 0) {
+		return;
+	}
+	fsr = smmu_rd(smmu_ctx_base + SMMU_CB_FSR);
+	gf = smmu_rd(smmu_base + SMMU_SGFSR);
+	if ((fsr & SMMU_FSR_ALL) == 0 && gf == 0) {
+		tell("smmu (%s): 0 faults (ctx=%u)\n", when, smmu_ctx);
+		return;
+	}
+	far_lo = smmu_rd(smmu_ctx_base + SMMU_CB_FAR);
+	far_hi = smmu_rd(smmu_ctx_base + SMMU_CB_FAR + 4u);
+	fsynr0 = smmu_rd(smmu_ctx_base + SMMU_CB_FSYNR0);
+	gfsynr0 = smmu_rd(smmu_base + SMMU_SGFSYNR0);
+	gfsynr1 = smmu_rd(smmu_base + SMMU_SGFSYNR1);
+	tell("smmu (%s): FAULT ctx=%u fsr=%#x far=%#llx fsynr0=%#x sgfsr=%#x sgfsynr0=%#x sgfsynr1=%#x\n",
+	    when, smmu_ctx, fsr, ((uint64_t)far_hi << 32) | far_lo, fsynr0, gf, gfsynr0, gfsynr1);
+	smmu_wr(smmu_ctx_base + SMMU_CB_FSR, SMMU_FSR_ALL);
+}
+
+static void
+mhi_ring_db(uint32_t db_off, uint64_t wp)
+{
+	wr(bar0_base + db_off + 4u, (uint32_t)(wp >> 32));
+	wr(bar0_base + db_off, (uint32_t)wp);
+}
+
+static const uint8_t *
+load_root_fw(const char *name, uint64_t *out_size)
+{
+	char path[128];
+	vfs_context_t context = vfs_context_kernel();
+	vnode_t vnode = NULLVP;
+	struct vnode_attr attr;
+	uint8_t *data;
+	int left = 0, err;
+
+	if (rootvnode == NULLVP) {
+		return NULL;
+	}
+	snprintf(path, sizeof(path), "/fw/%s", name);
+	if (vnode_lookup(path, 0, &vnode, context) != 0) {
+		return NULL;
+	}
+	VATTR_INIT(&attr);
+	VATTR_WANTED(&attr, va_data_size);
+	if (vnode_getattr(vnode, &attr, context) != 0 ||
+	    attr.va_data_size == 0 || attr.va_data_size > WIFI_MAX_FW_BYTES) {
+		vnode_put(vnode);
+		return NULL;
+	}
+	data = kalloc_data(attr.va_data_size, Z_WAITOK);
+	if (data == NULL) {
+		vnode_put(vnode);
+		return NULL;
+	}
+	err = vn_rdwr(UIO_READ, vnode, (caddr_t)data, (int)attr.va_data_size, 0,
+	    UIO_SYSSPACE, 0, vfs_context_ucred(context), &left, vfs_context_proc(context));
+	vnode_put(vnode);
+	if (err != 0 || left != 0) {
+		tell("root fw %s read error=%d left=%d\n", path, err, left);
+		kfree_data(data, attr.va_data_size);
+		return NULL;
+	}
+	*out_size = attr.va_data_size;
+	return data;
+}
+
+static void
+er_ring_info(unsigned er, uint32_t *off_out, uint32_t *els_out)
+{
+	static const uint32_t offs[3] = { OFF_ER0_RING, OFF_ER1_RING, OFF_ER2_RING };
+	static const uint32_t els[3]  = { WIFI_ER0_RING_ELS, WIFI_ER1_RING_ELS, WIFI_ER2_RING_ELS };
+
+	*off_out = offs[er];
+	*els_out = els[er];
+}
+
+static unsigned
+drain_er(unsigned er, bool log_events, uint32_t *seen_cmd_chid, uint32_t *seen_cmd_code,
+    uint32_t *seen_tx_chid, uint32_t *seen_tx_len, uint64_t *seen_tx_ptr)
+{
+	struct mhi_event_ctxt *er_ctxt = (struct mhi_event_ctxt *)pool_va(OFF_ER_CTXT);
+	uint32_t ring_off, els, count = 0;
+	struct mhi_tre *ring;
+
+	er_ring_info(er, &ring_off, &els);
+	ring = (struct mhi_tre *)pool_va(ring_off);
+
+	for (unsigned guard = 0; guard < els; guard++) {
+		uint32_t idx = er_rp_idx[er];
+		struct mhi_tre *ev = &ring[idx];
+		uint32_t type, code, chid, len;
+		uint64_t ptr, next_wp;
+
+		dcache_civac((vm_offset_t)ev, sizeof(*ev));
+		type = (ev->dword[1] >> 16) & 0xffu;
+		if (type == 0u) {
+			break;
+		}
+		ptr = ev->ptr;
+		code = (ev->dword[0] >> 24) & 0xffu;
+		len = ev->dword[0] & 0xffffu;
+		chid = (ev->dword[1] >> 24) & 0xffu;
+
+		if (log_events) {
+			tell("ER%u[%u]: type=%#x code=%#x chid=%u len=%u ptr=%#llx d0=%#x d1=%#x\n",
+			    er, idx, type, code, chid, len, (unsigned long long)ptr,
+			    ev->dword[0], ev->dword[1]);
+		}
+		if (type == MHI_PKT_TYPE_CMD_COMPL_EV && seen_cmd_code != NULL) {
+			*seen_cmd_code = code;
+			if (seen_cmd_chid != NULL) {
+				*seen_cmd_chid = chid;
+			}
+		} else if (type == MHI_PKT_TYPE_TX_EV && seen_tx_chid != NULL) {
+			*seen_tx_chid = chid;
+			if (seen_tx_len != NULL) {
+				*seen_tx_len = len;
+			}
+			if (seen_tx_ptr != NULL) {
+				*seen_tx_ptr = ptr;
+			}
+		}
+
+		ev->ptr = 0;
+		ev->dword[0] = 0;
+		ev->dword[1] = 0;
+		FlushPoC_DcacheRegion((vm_offset_t)ev, sizeof(*ev));
+
+		next_wp = WIFI_IOVA_BASE + ring_off + (uint64_t)idx * sizeof(struct mhi_tre);
+		er_rp_idx[er] = (idx + 1u) % els;
+		er_ctxt[er].wp = next_wp;
+		FlushPoC_DcacheRegion((vm_offset_t)&er_ctxt[er], sizeof(struct mhi_event_ctxt));
+		mhi_ring_db(mhi_erdboff + 8u * er, next_wp);
+		count++;
+		if (type == MHI_PKT_TYPE_TX_EV && seen_tx_chid != NULL) {
+			break;
+		}
+	}
+	return count;
+}
+
 /* ---- teardown ------------------------------------------------------------------------------------- */
 
 static void
@@ -359,6 +738,45 @@ teardown(const char *why)
 	}
 	torn_down = true;
 	tell("teardown (%s)\n", why);
+
+	if (mhi_started && bar0_base != 0) {
+		uint32_t ctrl;
+
+		wr(bar0_base + MHI_MHICTRL, 1u << 1); /* MHI RESET */
+		for (unsigned ms = 0; ms < 50; ms++) {
+			ctrl = rd(bar0_base + MHI_MHICTRL);
+			if ((ctrl & (1u << 1)) == 0 || ctrl == 0xffffffffu) {
+				break;
+			}
+			pcie_wait_us(1000);
+		}
+		mhi_started = false;
+	}
+	if (bdf_sid_programmed && parf_base != 0) {
+		wr(parf_base + PARF_BDF_TO_SID_CFG, rd(parf_base + PARF_BDF_TO_SID_CFG) | 1u);
+		bdf_sid_programmed = false;
+	}
+	if (smmu_on && smmu_base != 0 && smmu_ctx_base != 0) {
+		if (!quiescing) {
+			lck_mtx_lock(&hakios_smmu_lock);
+		}
+		smmu_wr(smmu_base + SMMU_SMR(smmu_match_ep), smmu_old_smr_ep);
+		smmu_wr(smmu_base + SMMU_S2CR(smmu_match_ep), smmu_old_s2cr_ep);
+		smmu_wr(smmu_base + SMMU_SMR(smmu_match_rc), smmu_old_smr_rc);
+		smmu_wr(smmu_base + SMMU_S2CR(smmu_match_rc), smmu_old_s2cr_rc);
+		smmu_wr(smmu_ctx_base + SMMU_CB_SCTLR, smmu_old_sctlr);
+		smmu_on = false;
+		if (!quiescing) {
+			lck_mtx_unlock(&hakios_smmu_lock);
+		}
+		tell("SMMU ctx %u restored\n", smmu_ctx);
+	}
+	if (fw_owned && fw_data != NULL && !quiescing) {
+		kfree_data((void *)(uintptr_t)fw_data, fw_size);
+		fw_data = NULL;
+		fw_size = 0;
+		fw_owned = false;
+	}
 
 	if (pins_touched && tlmm != 0) {
 		gpio_set(GPIO_PERST, false);
@@ -725,11 +1143,27 @@ step6_ep_and_mhi(void)
 		tell("step 6: direct MHIREGLEN=%#x (no iATU1 needed)\n", reglen);
 	}
 
+	mhi_chdboff = rd(bar0_base + MHI_CHDBOFF);
+	mhi_erdboff = rd(bar0_base + MHI_ERDBOFF);
 	bhioff = rd(bar0_base + MHI_BHIOFF);
-	tell("step 6: MHI MHIREGLEN=%#x MHIVER=%#x MHICFG=%#x CHDBOFF=%#x ERDBOFF=%#x BHIOFF=%#x MHICTRL=%#x MHISTATUS=%#x\n",
+	mhi_bhioff = bhioff;
+	mhi_bhieoff = rd(bar0_base + MHI_BHIEOFF);
+	tell("step 6: MHI MHIREGLEN=%#x MHIVER=%#x MHICFG=%#x CHDBOFF=%#x ERDBOFF=%#x BHIOFF=%#x BHIEOFF=%#x MHICTRL=%#x MHISTATUS=%#x\n",
 	    reglen, rd(bar0_base + MHI_MHIVER), rd(bar0_base + MHI_MHICFG),
-	    rd(bar0_base + MHI_CHDBOFF), rd(bar0_base + MHI_ERDBOFF),
-	    bhioff, rd(bar0_base + MHI_MHICTRL), rd(bar0_base + MHI_MHISTATUS));
+	    mhi_chdboff, mhi_erdboff, bhioff, mhi_bhieoff,
+	    rd(bar0_base + MHI_MHICTRL), rd(bar0_base + MHI_MHISTATUS));
+
+	{
+		uint32_t soc = rd(bar0_base + MHI_SOC_HW_VERSION);
+		uint32_t fam = (soc >> 28) & 0xfu;
+		uint32_t dev = (soc >> 16) & 0xfffu;
+		uint32_t maj = (soc >> 8) & 0xfu;
+		uint32_t min = soc & 0xffu;
+
+		soc_major_ver = maj;
+		tell("step 6: SOC_HW_VERSION=%#x (fam=%#x dev=%#x maj=%u min=%#x -> %s)\n",
+		    soc, fam, dev, maj, min, (maj == 2u) ? "amss20.bin" : "amss.bin");
+	}
 
 	if (bhioff != 0xffffffffu && bhioff < BAR0_WIN_SIZE && (bhioff & 3u) == 0u) {
 		vm_offset_t bhi = bar0_base + bhioff;
@@ -741,8 +1175,743 @@ step6_ep_and_mhi(void)
 	} else {
 		tell("step 6: BHIOFF=%#x out of range; skipping BHI readout\n", bhioff);
 	}
+
+	/* Walk standard PCI capability list (read-only). */
+	msi_cap_off = 0;
+	msi_is_64 = false;
+	msi_mmc = 0;
+	{
+		uint32_t cap_off = rd(conf_base + 0x34u) & 0xfcu;
+
+		for (unsigned i = 0; i < 16 && cap_off >= 0x40u && cap_off < 0xfcu; i++) {
+			uint32_t hdr = rd(conf_base + cap_off);
+			uint32_t id = hdr & 0xffu;
+			uint32_t next = (hdr >> 8) & 0xfcu;
+
+			tell("step 6: cap[%u] off=%#x id=%#x hdr=%#x\n", i, cap_off, id, hdr);
+			if (id == 0x05u) {
+				uint32_t msgctl = (hdr >> 16) & 0xffffu;
+				uint32_t addr_lo = rd(conf_base + cap_off + 4u);
+				uint32_t addr_hi = 0, data;
+
+				msi_cap_off = cap_off;
+				msi_is_64 = ((msgctl & (1u << 7)) != 0);
+				msi_mmc = (msgctl >> 1) & 0x7u;
+				if (msi_is_64) {
+					addr_hi = rd(conf_base + cap_off + 8u);
+					data = rd(conf_base + cap_off + 12u);
+				} else {
+					data = rd(conf_base + cap_off + 8u);
+				}
+				tell("step 6: MSI cap off=%#x msgctl=%#x 64b=%d mmc=%u addr=%#x:%#x data=%#x\n",
+				    cap_off, msgctl, msi_is_64, msi_mmc, addr_hi, addr_lo, data);
+			}
+			cap_off = next;
+		}
+	}
 	tell("step 6: done\n");
 	return true;
+}
+
+/* ---- steps 7..9 (Stage 2) ------------------------------------------------------------------------- */
+
+static bool
+step7_smmu_and_fw(void)
+{
+	static const struct {
+		uint16_t bdf;
+		uint8_t pcie_sid;
+	} sid_entries[2] = {
+		{ 0x0000u, 0x00u }, /* RC -> SMMU SID 0x1c00 */
+		{ 0x0100u, 0x01u }, /* EP -> SMMU SID 0x1c01 */
+	};
+	uint32_t scr0, idr0, idr1, matches, contexts, smmu_page, smmu_pages;
+	bool used[256] = { false };
+	uint64_t *l1, *l2, ttbr;
+	uint32_t sees_rc = (1u << 31) | PCIE0_SMMU_SID_RC;
+	uint32_t sees_ep = (1u << 31) | PCIE0_SMMU_SID_EP;
+	const char *primary_fw, *fallback_fw, *chosen_fw;
+
+	/* 1. Program PARF BDF-to-SID table (pci-msm.c:4983-5054). */
+	wr(parf_base + PARF_BDF_TO_SID_CFG, rd(parf_base + PARF_BDF_TO_SID_CFG) & ~1u);
+	for (unsigned i = 0; i < 256; i++) {
+		wr(parf_base + PARF_BDF_TO_SID_TABLE_N + i * 4u, 0u);
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		uint8_t bdf_be[2] = {
+			(uint8_t)(sid_entries[i].bdf >> 8),
+			(uint8_t)(sid_entries[i].bdf & 0xffu),
+		};
+		uint8_t hash = pcie_crc8_msb(bdf_be, 2);
+		uint32_t val = rd(parf_base + PARF_BDF_TO_SID_TABLE_N + hash * 4u);
+
+		while (val != 0u) {
+			uint8_t prev = hash++;
+
+			if ((val & 0xffu) == 0u) {
+				wr(parf_base + PARF_BDF_TO_SID_TABLE_N + prev * 4u, val | hash);
+			}
+			val = rd(parf_base + PARF_BDF_TO_SID_TABLE_N + hash * 4u);
+		}
+		val = ((uint32_t)sid_entries[i].bdf << 16) | ((uint32_t)sid_entries[i].pcie_sid << 8);
+		wr(parf_base + PARF_BDF_TO_SID_TABLE_N + hash * 4u, val);
+		tell("step 7: BDF %#x -> pcie_sid %#x hash=%#x entry=%#x\n",
+		    sid_entries[i].bdf, sid_entries[i].pcie_sid, hash, val);
+	}
+	bdf_sid_programmed = true;
+
+	/* 2. Allocate 10 MiB DMA pool in 512 KiB chunks. */
+	for (unsigned c = 0; c < WIFI_POOL_CHUNKS; c++) {
+		if (pool_chunks[c] != 0) {
+			bzero((void *)pool_chunks[c], WIFI_CHUNK_BYTES);
+			continue;
+		}
+		if (kmem_alloc(kernel_map, &pool_chunks[c], WIFI_CHUNK_BYTES,
+		    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+			pool_chunks[c] = 0;
+			tell("step 7: DMA pool chunk %u alloc failed\n", c);
+			return false;
+		}
+	}
+	tell("step 7: allocated %u x %u KiB DMA pool (%u MiB)\n",
+	    WIFI_POOL_CHUNKS, WIFI_CHUNK_BYTES / 1024u, WIFI_POOL_BYTES / (1024u * 1024u));
+
+	/* 3. Program APPS SMMU (0x15000000) under hakios_smmu_lock. */
+	smmu_base = ml_io_map(APPS_SMMU_PHYS, 0x2000UL);
+	if (smmu_base == 0) {
+		tell("step 7: failed to map APPS SMMU\n");
+		return false;
+	}
+	lck_mtx_lock(&hakios_smmu_lock);
+	scr0 = smmu_rd(smmu_base + SMMU_SCR0);
+	idr0 = smmu_rd(smmu_base + SMMU_IDR0);
+	idr1 = smmu_rd(smmu_base + SMMU_IDR1);
+	matches = idr0 & 0xffu;
+	contexts = idr1 & 0xffu;
+	smmu_page = (idr1 >> 31) ? 0x10000u : 0x1000u;
+	smmu_pages = 2u << ((idr1 >> 28) & 7u);
+	if ((scr0 & (1u << 3)) != 0 || 2u * smmu_pages * smmu_page != 0x100000u) {
+		lck_mtx_unlock(&hakios_smmu_lock);
+		tell("step 7: unsupported SMMU layout (scr0=%#x idr0=%#x idr1=%#x)\n", scr0, idr0, idr1);
+		return false;
+	}
+	smmu_match_rc = ~0u;
+	smmu_match_ep = ~0u;
+	for (uint32_t n = 0; n < matches && SMMU_SMR(n) < 0xc00u; n++) {
+		uint32_t smr = smmu_rd(smmu_base + SMMU_SMR(n));
+		uint32_t s2cr = smmu_rd(smmu_base + SMMU_S2CR(n));
+
+		if (smr >> 31) {
+			uint32_t st = smr & 0x7fffu;
+			uint32_t mask = (smr >> 16) & 0x7fffu;
+
+			used[s2cr & 0xffu] = true;
+			if (((st ^ PCIE0_SMMU_SID_RC) & ~mask) == 0 ||
+			    ((st ^ PCIE0_SMMU_SID_EP) & ~mask) == 0) {
+				lck_mtx_unlock(&hakios_smmu_lock);
+				tell("step 7: SMR %u already covers PCIe0 SID (smr=%#x s2cr=%#x)\n", n, smr, s2cr);
+				return false;
+			}
+		} else if (smmu_match_rc == ~0u) {
+			smmu_match_rc = n;
+			smmu_old_smr_rc = smr;
+			smmu_old_s2cr_rc = s2cr;
+		} else if (smmu_match_ep == ~0u) {
+			smmu_match_ep = n;
+			smmu_old_smr_ep = smr;
+			smmu_old_s2cr_ep = s2cr;
+		}
+	}
+	for (smmu_ctx = 0; smmu_ctx < contexts && used[smmu_ctx]; smmu_ctx++) {
+	}
+	if (smmu_match_rc == ~0u || smmu_match_ep == ~0u || smmu_ctx >= contexts) {
+		lck_mtx_unlock(&hakios_smmu_lock);
+		tell("step 7: no free SMMU SMR/context (rc=%u ep=%u ctx=%u/%u)\n",
+		    smmu_match_rc, smmu_match_ep, smmu_ctx, contexts);
+		return false;
+	}
+	smmu_second_base = ml_io_map(APPS_SMMU_PHYS + smmu_page, 0x1000UL);
+	smmu_ctx_base = ml_io_map(APPS_SMMU_PHYS + (smmu_pages + smmu_ctx) * smmu_page, 0x1000UL);
+	if (smmu_second_base == 0 || smmu_ctx_base == 0) {
+		lck_mtx_unlock(&hakios_smmu_lock);
+		tell("step 7: failed to map SMMU second/context page\n");
+		return false;
+	}
+	smmu_old_sctlr = smmu_rd(smmu_ctx_base + SMMU_CB_SCTLR);
+	if ((smmu_old_sctlr & 1u) != 0) {
+		lck_mtx_unlock(&hakios_smmu_lock);
+		tell("step 7: SMMU ctx %u already enabled (sctlr=%#x)\n", smmu_ctx, smmu_old_sctlr);
+		return false;
+	}
+
+	/* Allocate 7 x 4 KiB page table pages: L1 + L2 + 5 * L3. */
+	if (smmu_tables == 0 &&
+	    kmem_alloc(kernel_map, &smmu_tables, (2u + WIFI_L3_TABLES) * 4096u,
+	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		lck_mtx_unlock(&hakios_smmu_lock);
+		tell("step 7: page table alloc failed\n");
+		return false;
+	}
+	l1 = (uint64_t *)smmu_tables;
+	l2 = (uint64_t *)(smmu_tables + 4096u);
+	bzero(l1, (2u + WIFI_L3_TABLES) * 4096u);
+	l1[WIFI_IOVA_BASE >> 30] = kvtophys((vm_offset_t)l2) | 3ull;
+	for (uint32_t t = 0; t < WIFI_L3_TABLES; t++) {
+		uint64_t *l3 = (uint64_t *)(smmu_tables + (2u + t) * 4096u);
+
+		l2[((WIFI_IOVA_BASE >> 21) & 0x1ffu) + t] = kvtophys((vm_offset_t)l3) | 3ull;
+		for (uint32_t p = 0; p < 512u; p++) {
+			uint32_t off = (t * 512u + p) * 4096u;
+
+			l3[p] = kvtophys(pool_va(off)) | SMMU_PTE_NC;
+		}
+	}
+	FlushPoC_DcacheRegion(smmu_tables, (2u + WIFI_L3_TABLES) * 4096u);
+	__asm__ volatile ("dsb sy" ::: "memory");
+
+	ttbr = kvtophys(smmu_tables) | ((uint64_t)smmu_ctx << 48);
+	smmu_wr(smmu_ctx_base + SMMU_CB_SCTLR, 0u);
+	smmu_wr(smmu_second_base + SMMU_CBA2R(smmu_ctx), SMMU_CBA2R_64_BIT);
+	smmu_wr(smmu_second_base + SMMU_CBAR(smmu_ctx), SMMU_CBAR_STAGE_1);
+	smmu_wr(smmu_ctx_base + SMMU_CB_TCR2, SMMU_TCR2);
+	smmu_wr(smmu_ctx_base + SMMU_CB_TCR, SMMU_TCR_39_BITS);
+	smmu_wr(smmu_ctx_base + SMMU_CB_TTBR0, (uint32_t)ttbr);
+	smmu_wr(smmu_ctx_base + SMMU_CB_TTBR0 + 4u, (uint32_t)(ttbr >> 32));
+	smmu_wr(smmu_ctx_base + SMMU_CB_TTBR1, 0u);
+	smmu_wr(smmu_ctx_base + SMMU_CB_TTBR1 + 4u, 0u);
+	smmu_wr(smmu_ctx_base + SMMU_CB_MAIR0, SMMU_MAIR0);
+	smmu_wr(smmu_ctx_base + SMMU_CB_MAIR1, 0u);
+	smmu_wr(smmu_ctx_base + SMMU_CB_FSR, SMMU_FSR_ALL);
+	smmu_wr(smmu_ctx_base + SMMU_CB_TLBIASID, smmu_ctx);
+	smmu_wr(smmu_ctx_base + SMMU_CB_TLBSYNC, 1u);
+	for (unsigned ms = 0; (smmu_rd(smmu_ctx_base + SMMU_CB_TLBSTATUS) & 1u) != 0; ms++) {
+		if (ms >= 100u) {
+			lck_mtx_unlock(&hakios_smmu_lock);
+			tell("step 7: SMMU TLBSYNC timed out\n");
+			return false;
+		}
+		sleep_ms(1);
+	}
+	smmu_wr(smmu_ctx_base + SMMU_CB_SCTLR, SMMU_SCTLR_ON);
+	smmu_on = true;
+	smmu_wr(smmu_base + SMMU_S2CR(smmu_match_rc), smmu_ctx);
+	smmu_wr(smmu_base + SMMU_SMR(smmu_match_rc), sees_rc);
+	smmu_wr(smmu_base + SMMU_S2CR(smmu_match_ep), smmu_ctx);
+	smmu_wr(smmu_base + SMMU_SMR(smmu_match_ep), sees_ep);
+	if (smmu_rd(smmu_base + SMMU_SMR(smmu_match_rc)) != sees_rc ||
+	    (smmu_rd(smmu_base + SMMU_S2CR(smmu_match_rc)) & 0x300ffu) != smmu_ctx ||
+	    smmu_rd(smmu_base + SMMU_SMR(smmu_match_ep)) != sees_ep ||
+	    (smmu_rd(smmu_base + SMMU_S2CR(smmu_match_ep)) & 0x300ffu) != smmu_ctx ||
+	    (smmu_rd(smmu_ctx_base + SMMU_CB_SCTLR) & 1u) == 0 ||
+	    smmu_rd(smmu_ctx_base + SMMU_CB_TTBR0) != (uint32_t)ttbr) {
+		lck_mtx_unlock(&hakios_smmu_lock);
+		tell("step 7: SMMU readback mismatch\n");
+		return false;
+	}
+	lck_mtx_unlock(&hakios_smmu_lock);
+	tell("step 7: SMMU ctx=%u smr_rc=%u(0x1c00) smr_ep=%u(0x1c01) iova=%#llx..%#llx\n",
+	    smmu_ctx, smmu_match_rc, smmu_match_ep,
+	    (unsigned long long)WIFI_IOVA_BASE, (unsigned long long)(WIFI_IOVA_BASE + WIFI_POOL_BYTES - 1u));
+	smmu_check_fault("step7");
+
+	/* Optional MSI enable (after SMMU is up so dummy MSI target translates cleanly). */
+	if (want_msi != 0 && msi_cap_off != 0) {
+		uint32_t hdr = rd(conf_base + msi_cap_off);
+		uint32_t mme = (msi_mmc >= 2u) ? 2u : msi_mmc;
+		uint32_t msgctl = ((hdr >> 16) & ~0x71u) | (mme << 4) | 1u;
+		uint32_t msi_iova = (uint32_t)(WIFI_IOVA_BASE + OFF_DUMMY_MSI);
+
+		wr(conf_base + msi_cap_off + 4u, msi_iova);
+		if (msi_is_64) {
+			wr(conf_base + msi_cap_off + 8u, 0u);
+			wr(conf_base + msi_cap_off + 12u, 0u);
+		} else {
+			wr(conf_base + msi_cap_off + 8u, 0u);
+		}
+		wr(conf_base + msi_cap_off, (hdr & 0xffffu) | (msgctl << 16));
+		tell("step 7: MSI enabled -> iova=%#x msgctl=%#x (mme=%u)\n", msi_iova, msgctl, mme);
+	}
+
+	/* 4. Locate QCA6490 firmware (amss20.bin for major==2, else amss.bin). */
+	if (force_fw_v2 != 0) {
+		primary_fw = "amss20.bin";
+		fallback_fw = "amss.bin";
+	} else if (force_fw_v1 != 0) {
+		primary_fw = "amss.bin";
+		fallback_fw = "amss20.bin";
+	} else if (soc_major_ver == 2u) {
+		primary_fw = "amss20.bin";
+		fallback_fw = "amss.bin";
+	} else {
+		primary_fw = "amss.bin";
+		fallback_fw = "amss20.bin";
+	}
+	chosen_fw = primary_fw;
+	fw_owned = false;
+	fw_size = 0;
+	fw_data = hakios_image_file("fw", primary_fw, &fw_size, NULL);
+	if (fw_data == NULL) {
+		chosen_fw = fallback_fw;
+		fw_data = hakios_image_file("fw", fallback_fw, &fw_size, NULL);
+	}
+	if (fw_data == NULL) {
+		chosen_fw = primary_fw;
+		fw_data = load_root_fw(primary_fw, &fw_size);
+		if (fw_data == NULL) {
+			chosen_fw = fallback_fw;
+			fw_data = load_root_fw(fallback_fw, &fw_size);
+		}
+		if (fw_data != NULL) {
+			fw_owned = true;
+		}
+	}
+	if (fw_data == NULL) {
+		tell("step 7: firmware (%s / %s) not found in RAM disk or /fw\n", primary_fw, fallback_fw);
+		return false;
+	}
+	if (fw_size < WIFI_SBL_MAX_BYTES || fw_size > WIFI_MAX_FW_BYTES ||
+	    fw_data[0] != 0x7fu || fw_data[1] != 'E' || fw_data[2] != 'L' || fw_data[3] != 'F') {
+		tell("step 7: %s invalid (size=%llu magic=%02x%02x%02x%02x)\n",
+		    chosen_fw, (unsigned long long)fw_size,
+		    fw_data[0], fw_data[1], fw_data[2], fw_data[3]);
+		return false;
+	}
+	tell("step 7: loaded %s (%llu bytes, %s) ELF=%02x%02x%02x%02x%02x%02x%02x%02x; done\n",
+	    chosen_fw, (unsigned long long)fw_size, fw_owned ? "/fw" : "ramdisk",
+	    fw_data[0], fw_data[1], fw_data[2], fw_data[3],
+	    fw_data[4], fw_data[5], fw_data[6], fw_data[7]);
+	return true;
+}
+
+static bool
+step8_mhi_boot_amss(void)
+{
+	vm_offset_t bhi = bar0_base + mhi_bhioff;
+	vm_offset_t bhie = bar0_base + mhi_bhieoff;
+	uint32_t ee, bhi_st = 0, st_code = 0, mhictrl = 0, mhistat = 0;
+	uint32_t tx_vec_st = 0, tx_code = 0, n_segs = 0;
+	uint32_t wake_db_off, mhicfg;
+	struct mhi_chan_ctxt *ch_ctxt;
+	struct mhi_event_ctxt *er_ctxt;
+	struct mhi_cmd_ctxt *cmd_ctxt;
+	struct bhi_vec_entry *vec;
+	static const struct {
+		uint32_t ch;
+		uint32_t dir;
+	} init_chans[] = {
+		{ 0u,  MHI_CH_TYPE_OUTBOUND },
+		{ 1u,  MHI_CH_TYPE_INBOUND  },
+		{ 4u,  MHI_CH_TYPE_OUTBOUND },
+		{ 5u,  MHI_CH_TYPE_INBOUND  },
+		{ 20u, MHI_CH_TYPE_OUTBOUND },
+		{ 21u, MHI_CH_TYPE_INBOUND  },
+	};
+	static const uint32_t er_els[3] = { WIFI_ER0_RING_ELS, WIFI_ER1_RING_ELS, WIFI_ER2_RING_ELS };
+	static const uint32_t er_msi[3] = { 1u, 2u, 0u };
+	static const uint32_t er_off[3] = { OFF_ER0_RING, OFF_ER1_RING, OFF_ER2_RING };
+
+	if (mhi_bhioff == 0xffffffffu || mhi_bhioff >= BAR0_WIN_SIZE ||
+	    mhi_bhieoff == 0xffffffffu || mhi_bhieoff >= BAR0_WIN_SIZE) {
+		tell("step 8: invalid BHIOFF=%#x or BHIEOFF=%#x\n", mhi_bhioff, mhi_bhieoff);
+		return false;
+	}
+	ee = rd(bhi + BHI_EXECENV);
+	if (ee != MHI_EE_PBL) {
+		tell("step 8: expected EE=0 (PBL), got %#x\n", ee);
+		return false;
+	}
+
+	/* 1. BHI SBL upload (first 512 KiB). */
+	wr(bhi + BHI_INTVEC, 0u);
+	memcpy((void *)pool_va(OFF_SBL_BUF), fw_data, WIFI_SBL_MAX_BYTES);
+	FlushPoC_DcacheRegion(pool_va(OFF_SBL_BUF), WIFI_SBL_MAX_BYTES);
+	__asm__ volatile ("dsb sy" ::: "memory");
+
+	wr(bhi + BHI_STATUS, 0u);
+	wr(bhi + BHI_IMGADDR_HIGH, 0u);
+	wr(bhi + BHI_IMGADDR_LOW, (uint32_t)(WIFI_IOVA_BASE + OFF_SBL_BUF));
+	wr(bhi + BHI_IMGSIZE, WIFI_SBL_MAX_BYTES);
+	wr(bhi + BHI_IMGTXDB, 1u);
+	tell("step 8: BHI SBL triggered (iova=%#llx size=%#x)\n",
+	    (unsigned long long)(WIFI_IOVA_BASE + OFF_SBL_BUF), WIFI_SBL_MAX_BYTES);
+
+	for (unsigned ms = 0; ms < 5000u; ms += 10u) {
+		bhi_st = rd(bhi + BHI_STATUS);
+		st_code = (bhi_st >> 30) & 3u;
+		if (st_code == BHI_STATUS_SUCCESS || st_code == BHI_STATUS_ERROR) {
+			break;
+		}
+		sleep_ms(10);
+	}
+	tell("step 8: after BHI: STATUS=%#x(code=%u) EE=%#x ERR=%#x DBG1=%#x DBG2=%#x DBG3=%#x\n",
+	    bhi_st, st_code, rd(bhi + BHI_EXECENV), rd(bhi + BHI_ERRCODE),
+	    rd(bhi + BHI_ERRDBG1), rd(bhi + BHI_ERRDBG2), rd(bhi + BHI_ERRDBG3));
+	smmu_check_fault("after-bhi");
+	if (st_code != BHI_STATUS_SUCCESS) {
+		tell("step 8: BHI SBL load failed\n");
+		return false;
+	}
+
+	/* 2. Prepare MHI contexts and rings (in chunk 1). */
+	ch_ctxt = (struct mhi_chan_ctxt *)pool_va(OFF_CHAN_CTXT);
+	er_ctxt = (struct mhi_event_ctxt *)pool_va(OFF_ER_CTXT);
+	cmd_ctxt = (struct mhi_cmd_ctxt *)pool_va(OFF_CMD_CTXT);
+	bzero((void *)pool_va(OFF_MHI_BASE), WIFI_CHUNK_BYTES);
+	er_rp_idx[0] = er_rp_idx[1] = er_rp_idx[2] = 0u;
+	cmd_wp_idx = ch20_wp_idx = ch21_wp_idx = 0u;
+
+	for (unsigned i = 0; i < sizeof(init_chans) / sizeof(init_chans[0]); i++) {
+		uint32_t ch = init_chans[i].ch;
+
+		ch_ctxt[ch].cfg = MHI_CH_STATE_DISABLED | (MHI_BRSTMODE_DISABLE << 8);
+		ch_ctxt[ch].chtype = init_chans[i].dir;
+		ch_ctxt[ch].erindex = 1u;
+	}
+	for (unsigned i = 0; i < 3; i++) {
+		uint64_t rbase = WIFI_IOVA_BASE + er_off[i];
+
+		er_ctxt[i].cfg = 0u;
+		er_ctxt[i].ertype = MHI_ER_TYPE_VALID;
+		er_ctxt[i].msivec = er_msi[i];
+		er_ctxt[i].rbase = rbase;
+		er_ctxt[i].rlen = (uint64_t)er_els[i] * sizeof(struct mhi_tre);
+		er_ctxt[i].rp = rbase;
+		er_ctxt[i].wp = rbase;
+	}
+	cmd_ctxt[0].rbase = WIFI_IOVA_BASE + OFF_CMD_RING;
+	cmd_ctxt[0].rlen = (uint64_t)WIFI_CMD_RING_ELS * sizeof(struct mhi_tre);
+	cmd_ctxt[0].rp = cmd_ctxt[0].rbase;
+	cmd_ctxt[0].wp = cmd_ctxt[0].rbase;
+	FlushPoC_DcacheRegion(pool_va(OFF_MHI_BASE), WIFI_CHUNK_BYTES);
+
+	/* 3. Populate BHIe vector table and segments (mhi_boot.c:716-728). */
+	vec = (struct bhi_vec_entry *)pool_va(OFF_BHI_VEC);
+	{
+		uint64_t rem = fw_size;
+		uint64_t src_off = 0;
+
+		while (rem > 0) {
+			uint32_t chunk = (rem > WIFI_SEG_BYTES) ? WIFI_SEG_BYTES : (uint32_t)rem;
+			uint32_t seg_off = OFF_BHIE_SEG_BASE + n_segs * WIFI_SEG_BYTES;
+
+			memcpy((void *)pool_va(seg_off), fw_data + src_off, chunk);
+			FlushPoC_DcacheRegion(pool_va(seg_off), chunk);
+			vec[n_segs].dma_addr = WIFI_IOVA_BASE + seg_off;
+			vec[n_segs].size = chunk;
+			src_off += chunk;
+			rem -= chunk;
+			n_segs++;
+		}
+		FlushPoC_DcacheRegion((vm_offset_t)vec, n_segs * sizeof(struct bhi_vec_entry));
+		__asm__ volatile ("dsb sy" ::: "memory");
+	}
+	tell("step 8: prepared %u BHIe segments (%llu bytes)\n", n_segs, (unsigned long long)fw_size);
+
+	/* 4. Wait for MHI READY (RESET == 0 && READY == 1). */
+	{
+		uint32_t last_ee = 0xffu;
+		bool ready = false;
+
+		for (unsigned ms = 0; ms < 5000u; ms += 10u) {
+			mhictrl = rd(bar0_base + MHI_MHICTRL);
+			mhistat = rd(bar0_base + MHI_MHISTATUS);
+			ee = rd(bhi + BHI_EXECENV);
+			if (ee != last_ee) {
+				tell("step 8: wait-ready t=%ums EE=%#x MHICTRL=%#x MHISTATUS=%#x\n",
+				    ms, ee, mhictrl, mhistat);
+				last_ee = ee;
+			}
+			if ((mhictrl & (1u << 1)) == 0 && (mhistat & 1u) != 0) {
+				ready = true;
+				break;
+			}
+			sleep_ms(10);
+		}
+		if (!ready) {
+			tell("step 8: MHI READY timeout (MHICTRL=%#x MHISTATUS=%#x EE=%#x ERR=%#x)\n",
+			    mhictrl, mhistat, rd(bhi + BHI_EXECENV), rd(bhi + BHI_ERRCODE));
+			smmu_check_fault("ready-timeout");
+			return false;
+		}
+	}
+	tell("step 8: MHI READY (MHICTRL=%#x MHISTATUS=%#x EE=%#x)\n",
+	    mhictrl, mhistat, rd(bhi + BHI_EXECENV));
+
+	/* 5. Program MHI MMIO (mhi_init_mmio). */
+	mhi_started = true;
+	wr(bar0_base + MHI_CCABAP_HIGHER, 0u);
+	wr(bar0_base + MHI_CCABAP_LOWER, (uint32_t)(WIFI_IOVA_BASE + OFF_CHAN_CTXT));
+	wr(bar0_base + MHI_ECABAP_HIGHER, 0u);
+	wr(bar0_base + MHI_ECABAP_LOWER, (uint32_t)(WIFI_IOVA_BASE + OFF_ER_CTXT));
+	wr(bar0_base + MHI_CRCBAP_HIGHER, 0u);
+	wr(bar0_base + MHI_CRCBAP_LOWER, (uint32_t)(WIFI_IOVA_BASE + OFF_CMD_CTXT));
+
+	mhicfg = rd(bar0_base + MHI_MHICFG);
+	mhicfg = (mhicfg & 0x0000ffffu) | (3u << 16); /* NER=3, NHWER=0, preserve NCH/NHWCH */
+	wr(bar0_base + MHI_MHICFG, mhicfg);
+
+	wr(bar0_base + MHI_CTRLBASE_HIGHER, 0u);
+	wr(bar0_base + MHI_CTRLBASE_LOWER, (uint32_t)WIFI_IOVA_BASE);
+	wr(bar0_base + MHI_CTRLLIMIT_HIGHER, 0u);
+	wr(bar0_base + MHI_CTRLLIMIT_LOWER, (uint32_t)WIFI_IOVA_LIMIT);
+	wr(bar0_base + MHI_DATABASE_HIGHER, 0u);
+	wr(bar0_base + MHI_DATABASE_LOWER, (uint32_t)WIFI_IOVA_BASE);
+	wr(bar0_base + MHI_DATALIMIT_HIGHER, 0u);
+	wr(bar0_base + MHI_DATALIMIT_LOWER, (uint32_t)WIFI_IOVA_LIMIT);
+
+	wake_db_off = mhi_chdboff + 8u * MHI_DEV_WAKE_DB;
+	wr(bar0_base + wake_db_off + 4u, 0u);
+	wr(bar0_base + wake_db_off, 0u);
+
+	/* Arm SW event rings and ring their doorbells. */
+	for (unsigned i = 0; i < 3; i++) {
+		uint64_t wp = er_ctxt[i].rbase + er_ctxt[i].rlen - sizeof(struct mhi_tre);
+
+		er_ctxt[i].wp = wp;
+		FlushPoC_DcacheRegion((vm_offset_t)&er_ctxt[i], sizeof(struct mhi_event_ctxt));
+		mhi_ring_db(mhi_erdboff + 8u * i, wp);
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+
+	/* Transition MHI to M0. */
+	wr(bar0_base + MHI_MHICTRL, (rd(bar0_base + MHI_MHICTRL) & ~0xff02u) | (MHI_STATE_M0 << 8));
+
+	/* 6. Wait for EE == SBL (1). */
+	for (unsigned ms = 0; ms < 5000u; ms += 10u) {
+		drain_er(0, true, NULL, NULL, NULL, NULL, NULL);
+		ee = rd(bhi + BHI_EXECENV);
+		if (ee == MHI_EE_SBL || ee == MHI_EE_AMSS) {
+			break;
+		}
+		sleep_ms(10);
+	}
+	tell("step 8: sbl-ready: EE=%#x MHISTATUS=%#x MHICTRL=%#x\n",
+	    ee, rd(bar0_base + MHI_MHISTATUS), rd(bar0_base + MHI_MHICTRL));
+	smmu_check_fault("sbl-ready");
+	if (ee != MHI_EE_SBL && ee != MHI_EE_AMSS) {
+		tell("step 8: did not reach SBL EE (got %#x)\n", ee);
+		return false;
+	}
+
+	/* 7. Trigger BHIe full FW transfer. */
+	if (ee == MHI_EE_SBL) {
+		wr(bhie + BHIE_TXVECADDR_HIGH, 0u);
+		wr(bhie + BHIE_TXVECADDR_LOW, (uint32_t)(WIFI_IOVA_BASE + OFF_BHI_VEC));
+		wr(bhie + BHIE_TXVECSIZE, n_segs * (uint32_t)sizeof(struct bhi_vec_entry));
+		wr(bhie + BHIE_TXVECDB, 1u);
+		tell("step 8: BHIe TXVEC triggered (vec=%#llx sz=%u)\n",
+		    (unsigned long long)(WIFI_IOVA_BASE + OFF_BHI_VEC),
+		    n_segs * (uint32_t)sizeof(struct bhi_vec_entry));
+
+		for (unsigned ms = 0; ms < 10000u; ms += 20u) {
+			drain_er(0, true, NULL, NULL, NULL, NULL, NULL);
+			tx_vec_st = rd(bhie + BHIE_TXVECSTATUS);
+			tx_code = (tx_vec_st >> 30) & 3u;
+			if (tx_code == BHIE_TXVEC_XFER_COMPL || tx_code == BHIE_TXVEC_ERROR) {
+				break;
+			}
+			sleep_ms(20);
+		}
+		tell("step 8: after BHIe: TXVECSTATUS=%#x(code=%u) EE=%#x MHISTATUS=%#x\n",
+		    tx_vec_st, tx_code, rd(bhi + BHI_EXECENV), rd(bar0_base + MHI_MHISTATUS));
+		smmu_check_fault("after-bhie");
+		if (tx_code != BHIE_TXVEC_XFER_COMPL) {
+			tell("step 8: BHIe transfer failed\n");
+			return false;
+		}
+	}
+
+	/* 8. Wait for EE == AMSS (2). */
+	for (unsigned ms = 0; ms < 10000u; ms += 20u) {
+		drain_er(0, true, NULL, NULL, NULL, NULL, NULL);
+		ee = rd(bhi + BHI_EXECENV);
+		if (ee == MHI_EE_AMSS) {
+			break;
+		}
+		sleep_ms(20);
+	}
+	{
+		vm_offset_t msi_va = pool_va(OFF_DUMMY_MSI);
+
+		dcache_civac(msi_va, 64u);
+		tell("step 8: final: EE=%#x MHISTATUS=%#x ERRCODE=%#x dummy_msi[0..3]=%#x/%#x/%#x/%#x\n",
+		    ee, rd(bar0_base + MHI_MHISTATUS), rd(bhi + BHI_ERRCODE),
+		    *(volatile uint32_t *)(msi_va + 0), *(volatile uint32_t *)(msi_va + 4),
+		    *(volatile uint32_t *)(msi_va + 8), *(volatile uint32_t *)(msi_va + 12));
+	}
+	smmu_check_fault("amss");
+	if (ee != MHI_EE_AMSS) {
+		tell("step 8: did not reach AMSS (EE=%#x)\n", ee);
+		return false;
+	}
+	tell("step 8: AMSS MISSION MODE REACHED; done\n");
+	return true;
+}
+
+static bool
+mhi_start_channel(uint32_t chid, uint32_t dir, uint32_t ring_off, uint32_t els)
+{
+	struct mhi_chan_ctxt *ch_ctxt = (struct mhi_chan_ctxt *)pool_va(OFF_CHAN_CTXT);
+	struct mhi_cmd_ctxt *cmd_ctxt = (struct mhi_cmd_ctxt *)pool_va(OFF_CMD_CTXT);
+	struct mhi_tre *cmd_ring = (struct mhi_tre *)pool_va(OFF_CMD_RING);
+	uint64_t rbase = WIFI_IOVA_BASE + ring_off;
+	uint64_t next_wp;
+	struct mhi_tre *tre;
+	uint32_t seen_ch = 0xffu, seen_code = 0u;
+
+	ch_ctxt[chid].cfg = MHI_CH_STATE_ENABLED | (MHI_BRSTMODE_DISABLE << 8);
+	ch_ctxt[chid].chtype = dir;
+	ch_ctxt[chid].erindex = 1u;
+	ch_ctxt[chid].rbase = rbase;
+	ch_ctxt[chid].rlen = (uint64_t)els * sizeof(struct mhi_tre);
+	ch_ctxt[chid].rp = rbase;
+	ch_ctxt[chid].wp = rbase;
+	FlushPoC_DcacheRegion((vm_offset_t)&ch_ctxt[chid], sizeof(struct mhi_chan_ctxt));
+
+	tre = &cmd_ring[cmd_wp_idx];
+	tre->ptr = 0u;
+	tre->dword[0] = 0u;
+	tre->dword[1] = (chid << 24) | (MHI_CMD_TYPE_START << 16);
+	FlushPoC_DcacheRegion((vm_offset_t)tre, sizeof(*tre));
+
+	cmd_wp_idx = (cmd_wp_idx + 1u) % WIFI_CMD_RING_ELS;
+	next_wp = cmd_ctxt[0].rbase + (uint64_t)cmd_wp_idx * sizeof(struct mhi_tre);
+	cmd_ctxt[0].wp = next_wp;
+	FlushPoC_DcacheRegion((vm_offset_t)&cmd_ctxt[0], sizeof(struct mhi_cmd_ctxt));
+	__asm__ volatile ("dsb sy" ::: "memory");
+
+	wr(bar0_base + MHI_CRDB_HIGHER, (uint32_t)(next_wp >> 32));
+	wr(bar0_base + MHI_CRDB_LOWER, (uint32_t)next_wp);
+
+	for (unsigned ms = 0; ms < 2000u; ms += 10u) {
+		seen_code = 0u;
+		drain_er(0, true, &seen_ch, &seen_code, NULL, NULL, NULL);
+		if (seen_code != 0u) {
+			tell("step 9: START ch%u -> cmd_cc=%#x (ev_ch=%u)\n", chid, seen_code, seen_ch);
+			return seen_code == 1u;
+		}
+		sleep_ms(10);
+	}
+	tell("step 9: START ch%u timed out waiting for cmd completion\n", chid);
+	return false;
+}
+
+static bool
+step9_mhi_ipcr_probe(void)
+{
+	struct mhi_chan_ctxt *ch_ctxt = (struct mhi_chan_ctxt *)pool_va(OFF_CHAN_CTXT);
+	struct mhi_tre *ch20 = (struct mhi_tre *)pool_va(OFF_CH20_RING);
+	struct mhi_tre *ch21 = (struct mhi_tre *)pool_va(OFF_CH21_RING);
+	uint8_t *tx_buf = (uint8_t *)pool_va(OFF_CH20_TX_BUF);
+	struct qrtr_header qh;
+	struct qrtr_control qc;
+	uint32_t rx_count = 0, tx_count = 0;
+
+	/* Re-ring ER1/ER2 DBs in case AMSS expects fresh wake after transition. */
+	drain_er(0, true, NULL, NULL, NULL, NULL, NULL);
+	if (!mhi_start_channel(20u, MHI_CH_TYPE_OUTBOUND, OFF_CH20_RING, WIFI_IPCR_RING_ELS)) {
+		return false;
+	}
+	if (!mhi_start_channel(21u, MHI_CH_TYPE_INBOUND, OFF_CH21_RING, WIFI_IPCR_RING_ELS)) {
+		return false;
+	}
+
+	/* Queue 8 RX TREs on CH21 (INBOUND IPCR). */
+	for (unsigned k = 0; k < WIFI_IPCR_BUFS; k++) {
+		struct mhi_tre *tre = &ch21[ch21_wp_idx];
+		uint64_t buf_iova = WIFI_IOVA_BASE + OFF_CH21_RX_BUF + (uint64_t)k * WIFI_IPCR_BUF_SIZE;
+
+		tre->ptr = buf_iova;
+		tre->dword[0] = WIFI_IPCR_BUF_SIZE;
+		tre->dword[1] = (MHI_PKT_TYPE_TRANSFER << 16) | (1u << 9); /* IEOT */
+		FlushPoC_DcacheRegion((vm_offset_t)tre, sizeof(*tre));
+		ch21_wp_idx = (ch21_wp_idx + 1u) % WIFI_IPCR_RING_ELS;
+	}
+	ch_ctxt[21].wp = ch_ctxt[21].rbase + (uint64_t)ch21_wp_idx * sizeof(struct mhi_tre);
+	FlushPoC_DcacheRegion((vm_offset_t)&ch_ctxt[21], sizeof(struct mhi_chan_ctxt));
+	mhi_ring_db(mhi_chdboff + 8u * 21u, ch_ctxt[21].wp);
+
+	/* Send QRTR v1 HELLO (type=QRTR_HELLO=2, cmd=2) on CH20 (OUTBOUND IPCR). */
+	bzero(&qh, sizeof(qh));
+	bzero(&qc, sizeof(qc));
+	qh.version = 1u;
+	qh.type = QRTR_HELLO;
+	qh.from_node = QRTR_US;
+	qh.from_port = QRTR_CONTROL;
+	qh.size = (uint32_t)sizeof(qc);
+	qh.to_node = 0u;
+	qh.to_port = QRTR_CONTROL;
+	qc.command = QRTR_HELLO;
+	memcpy(tx_buf, &qh, sizeof(qh));
+	memcpy(tx_buf + sizeof(qh), &qc, sizeof(qc));
+	FlushPoC_DcacheRegion((vm_offset_t)tx_buf, sizeof(qh) + sizeof(qc));
+
+	{
+		struct mhi_tre *tre = &ch20[ch20_wp_idx];
+
+		tre->ptr = WIFI_IOVA_BASE + OFF_CH20_TX_BUF;
+		tre->dword[0] = (uint32_t)(sizeof(qh) + sizeof(qc));
+		tre->dword[1] = (MHI_PKT_TYPE_TRANSFER << 16) | (1u << 9); /* IEOT */
+		FlushPoC_DcacheRegion((vm_offset_t)tre, sizeof(*tre));
+		ch20_wp_idx = (ch20_wp_idx + 1u) % WIFI_IPCR_RING_ELS;
+		ch_ctxt[20].wp = ch_ctxt[20].rbase + (uint64_t)ch20_wp_idx * sizeof(struct mhi_tre);
+		FlushPoC_DcacheRegion((vm_offset_t)&ch_ctxt[20], sizeof(struct mhi_chan_ctxt));
+		mhi_ring_db(mhi_chdboff + 8u * 20u, ch_ctxt[20].wp);
+	}
+	tell("step 9: queued %u RX bufs on ch21, sent QRTR HELLO (%u bytes) on ch20\n",
+	    WIFI_IPCR_BUFS, (uint32_t)(sizeof(qh) + sizeof(qc)));
+
+	for (unsigned ms = 0; ms < 3000u; ms += 10u) {
+		drain_er(0, true, NULL, NULL, NULL, NULL, NULL);
+		for (unsigned burst = 0; burst < 16u; burst++) {
+			uint32_t t_ch = 0xffu, t_len = 0u;
+			uint64_t t_ptr = 0u;
+
+			if (drain_er(1, true, NULL, NULL, &t_ch, &t_len, &t_ptr) == 0u) {
+				break;
+			}
+			if (t_ch == 20u) {
+				tx_count++;
+			} else if (t_ch == 21u && t_ptr >= WIFI_IOVA_BASE + OFF_CH21_RX_BUF &&
+			    t_ptr < WIFI_IOVA_BASE + OFF_CH21_RX_BUF + WIFI_IPCR_BUFS * WIFI_IPCR_BUF_SIZE) {
+				uint32_t rx_end = OFF_CH21_RX_BUF + WIFI_IPCR_BUFS * WIFI_IPCR_BUF_SIZE;
+				uint32_t off = (uint32_t)(t_ptr - WIFI_IOVA_BASE);
+				uint32_t max_len = (t_len < rx_end - off) ? t_len : (rx_end - off);
+				const uint8_t *pkt = (const uint8_t *)pool_va(off);
+				struct qrtr_header rh;
+				uint32_t at = 0;
+
+				if (max_len > WIFI_IPCR_BUF_SIZE) {
+					max_len = WIFI_IPCR_BUF_SIZE;
+				}
+				dcache_civac((vm_offset_t)pkt, max_len);
+				rx_count++;
+				if (qrtr_frame(pkt, max_len, &rh, &at) == QRTR_FRAME_OK) {
+					if (rh.type == QRTR_NEW_SERVER && rh.size >= sizeof(struct qrtr_control)) {
+						struct qrtr_control rc;
+
+						memcpy(&rc, pkt + at, sizeof(rc));
+						tell("step 9: QRTR NEW_SERVER svc=%u(%#x) inst=%#x node=%u port=%u\n",
+						    rc.words[0], rc.words[0], rc.words[1], rc.words[2], rc.words[3]);
+					} else {
+						tell("step 9: QRTR rx type=%u from=%u:%u to=%u:%u sz=%u (raw=%uB)\n",
+						    rh.type, rh.from_node, rh.from_port, rh.to_node, rh.to_port, rh.size, max_len);
+					}
+				} else {
+					uint32_t w0 = 0u, w1 = 0u;
+
+					if (max_len >= 4u) memcpy(&w0, pkt, 4u);
+					if (max_len >= 8u) memcpy(&w1, pkt + 4u, 4u);
+					tell("step 9: ch21 rx %uB (non-qrtr or partial) w0=%#x w1=%#x\n",
+					    max_len, w0, w1);
+				}
+			}
+		}
+		sleep_ms(10);
+	}
+	smmu_check_fault("step9");
+	tell("step 9: IPCR summary tx_compl=%u rx_pkts=%u; done\n", tx_count, rx_count);
+	return rx_count > 0u;
 }
 
 static void
@@ -758,14 +1927,18 @@ pcie_thread(__unused void *param, __unused wait_result_t result)
 		sleep_ms(100);
 	}
 	if (!stopping) {
-		tell("starting Stage 1 probe up to step %u (bt=%u)\n", max_step, bt_active);
+		tell("starting Stage 2 probe up to step %u (bt=%u msi=%u fw_v1=%u fw_v2=%u)\n",
+		    max_step, bt_active, want_msi, force_fw_v1, force_fw_v2);
 		if (ok && max_step >= 1 && !stopping) ok = step1_map_and_inspect();
 		if (ok && max_step >= 2 && !stopping) ok = step2_power_and_gpio();
 		if (ok && max_step >= 3 && !stopping) ok = step3_clocks_and_parf();
 		if (ok && max_step >= 4 && !stopping) ok = step4_qmp_phy();
 		if (ok && max_step >= 5 && !stopping) ok = step5_link_train();
 		if (ok && max_step >= 6 && !stopping) ok = step6_ep_and_mhi();
-		tell("Stage 1 probe finished: %s (target=%u)\n", ok ? "OK" : "FAILED", max_step);
+		if (ok && max_step >= 7 && !stopping) ok = step7_smmu_and_fw();
+		if (ok && max_step >= 8 && !stopping) ok = step8_mhi_boot_amss();
+		if (ok && max_step >= 9 && !stopping) ok = step9_mhi_ipcr_probe();
+		tell("Stage 2 probe finished: %s (target=%u)\n", ok ? "OK" : "FAILED", max_step);
 	}
 
 	lck_mtx_lock(&state_lock);
@@ -785,12 +1958,18 @@ hakios_pcie_qca6490_init(void)
 	if (!PE_parse_boot_argn("wifi_pcie", &val, sizeof(val)) || val == 0) {
 		return;
 	}
-	if (val > 6u) {
-		val = 6u;
+	if (val > 9u) {
+		val = 9u;
 	}
 	target_step = val;
 	bt_active = 0;
+	want_msi = 0;
+	force_fw_v1 = 0;
+	force_fw_v2 = 0;
 	PE_parse_boot_argn("bt", &bt_active, sizeof(bt_active));
+	PE_parse_boot_argn("wifi_pcie_msi", &want_msi, sizeof(want_msi));
+	PE_parse_boot_argn("wifi_fw_v1", &force_fw_v1, sizeof(force_fw_v1));
+	PE_parse_boot_argn("wifi_fw_v2", &force_fw_v2, sizeof(force_fw_v2));
 	started = true;
 	torn_down = false;
 	stopping = false;
