@@ -34,6 +34,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <sys/board/input.h>
+#include <sys/board/qrtr.h>
 #include <sys/systm.h>
 #include <sys/vnode.h>
 #include <sys/vnode_internal.h>
@@ -53,6 +54,10 @@ extern uint64_t kvtophys(vm_offset_t va);
 extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
 extern lck_mtx_t hakios_smmu_lock;
 extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+extern void hakios_qmi_set_transport(const struct hakios_qrtr_ops *ops);
+extern int hakios_lx_start(void);
+extern void hakios_lx_stop(void);
+extern void hakios_lx_net_early(void);
 
 /* Dedicated exact 32-bit MMIO accessors for APPS SMMU (Gunyah EL2 hypervisor trap). */
 static uint32_t __attribute__((noinline))
@@ -188,8 +193,8 @@ static vm_offset_t tlmm;
 #define OFF_CH21_RING                   (OFF_MHI_BASE + 0x9000u)  /* 32 * 16 B = 512 B (INBOUND) */
 #define OFF_BHI_VEC                     (OFF_MHI_BASE + 0xa000u)  /* 32 * 16 B = 512 B */
 #define OFF_DUMMY_MSI                   (OFF_MHI_BASE + 0xb000u)  /* 4 KiB */
-#define OFF_CH20_TX_BUF                 (OFF_MHI_BASE + 0x10000u) /* 8 * 4 KiB */
-#define OFF_CH21_RX_BUF                 (OFF_MHI_BASE + 0x18000u) /* 8 * 4 KiB */
+#define OFF_CH20_TX_BUF                 (OFF_MHI_BASE + 0x10000u) /* 8 * 16 KiB = 128 KiB */
+#define OFF_CH21_RX_BUF                 (OFF_MHI_BASE + 0x30000u) /* 8 * 16 KiB = 128 KiB */
 #define OFF_BHIE_SEG_BASE               0x100000u                 /* 16 * 512 KiB = 8 MiB */
 #define WIFI_MAX_FW_BYTES               (16u * WIFI_CHUNK_BYTES)
 #define WIFI_SBL_MAX_BYTES              WIFI_CHUNK_BYTES
@@ -201,7 +206,20 @@ static vm_offset_t tlmm;
 #define WIFI_ER2_RING_ELS               32u
 #define WIFI_IPCR_RING_ELS              32u
 #define WIFI_IPCR_BUFS                  8u
-#define WIFI_IPCR_BUF_SIZE              4096u
+#define WIFI_IPCR_BUF_SIZE              16384u
+
+#define SMMU_BLOCK_NC                   (1ull | (0ull << 2) | (1ull << 6) | (2ull << 8) | (1ull << 10) | (1ull << 11))
+#define WIFI_RADIO_IOVA_START           0xa1000000ULL
+#define WIFI_RADIO_IOVA_END             0xb0000000ULL
+#define WIFI_EXTRA_L3_MAX               64u
+
+#define WLFW_SERVICE_ID                 0x45u
+#define QMI_WLFW_IND_REGISTER_REQ       0x0020u
+#define QMI_WLFW_CAP_REQ                0x0024u
+#define QMI_WLFW_HOST_CAP_REQ           0x0034u
+#define QMI_WLFW_REQUEST_MEM_IND        0x0035u
+#define QMI_CTL_RESP                    2u
+#define QMI_CTL_IND                     4u
 
 #define PHY_PHYS                        0x01c06000UL
 #define PHY_SIZE                        0x00002000UL
@@ -416,6 +434,9 @@ static uint32_t smmu_old_smr_rc, smmu_old_s2cr_rc;
 static uint32_t smmu_old_smr_ep, smmu_old_s2cr_ep;
 static uint32_t smmu_old_sctlr;
 static vm_offset_t smmu_tables;
+static vm_offset_t extra_l3_tables[WIFI_EXTRA_L3_MAX];
+static uint32_t extra_l3_count;
+static uint64_t radio_iova_next = WIFI_RADIO_IOVA_START;
 static vm_offset_t pool_chunks[WIFI_POOL_CHUNKS];
 
 static uint32_t mhi_chdboff, mhi_erdboff, mhi_bhioff, mhi_bhieoff;
@@ -427,6 +448,35 @@ static uint64_t fw_size;
 static bool fw_owned;
 static uint32_t er_rp_idx[3];
 static uint32_t cmd_wp_idx, ch20_wp_idx, ch21_wp_idx;
+static uint32_t ch20_tx_slot;
+static volatile uint32_t ch20_tx_done;
+static volatile bool mhi_amss_up, ipcr_open, ath11k_running;
+static volatile bool qrtr_thread_wanted, qrtr_thread_running;
+static thread_t qrtr_thread_is;
+
+static LCK_MTX_DECLARE(qrtr_lock, &pcie_lock_group);
+static LCK_MTX_DECLARE(qrtr_tx_lock, &pcie_lock_group);
+static LCK_MTX_DECLARE(qrtr_calling, &pcie_lock_group);
+
+struct pcie_qrtr_server {
+	bool there;
+	uint32_t service, instance, node, port;
+};
+struct hakios_qrtr_port {
+	uint32_t number;
+	hakios_qrtr_receive_t receive;
+	hakios_qrtr_server_t server;
+	void *context;
+	struct {
+		bool asked, fresh;
+		uint32_t service, instance;
+	} lookups[4];
+};
+static struct pcie_qrtr_server qrtr_servers[32];
+static struct hakios_qrtr_port qrtr_ports[8];
+static uint32_t qrtr_next_port = 0x4000u;
+static uint32_t qrtr_peer;
+static uint32_t qrtr_hellos;
 
 static uint32_t bt_active;
 static uint32_t target_step;
@@ -738,6 +788,19 @@ teardown(const char *why)
 	}
 	torn_down = true;
 	tell("teardown (%s)\n", why);
+
+	if (ath11k_running && !quiescing) {
+		hakios_lx_stop();
+		ath11k_running = false;
+	}
+	qrtr_thread_wanted = false;
+	if (!quiescing) {
+		for (unsigned ms = 0; qrtr_thread_running && ms < 2000u; ms += 10u) {
+			sleep_ms(10);
+		}
+	}
+	ipcr_open = false;
+	mhi_amss_up = false;
 
 	if (mhi_started && bar0_base != 0) {
 		uint32_t ctrl;
@@ -1747,7 +1810,695 @@ step8_mhi_boot_amss(void)
 		return false;
 	}
 	tell("step 8: AMSS MISSION MODE REACHED; done\n");
+	mhi_amss_up = true;
 	return true;
+}
+
+/* ---- QRTR over MHI IPCR ch20/ch21 ----------------------------------------------------------------- */
+
+static bool
+pcie_mhi_ipcr_send(const void *data, uint32_t len)
+{
+	struct mhi_chan_ctxt *ch_ctxt = (struct mhi_chan_ctxt *)pool_va(OFF_CHAN_CTXT);
+	struct mhi_tre *ch20 = (struct mhi_tre *)pool_va(OFF_CH20_RING);
+	uint32_t slot, before, off;
+	uint8_t *tx_buf;
+	struct mhi_tre *tre;
+	bool done = false;
+
+	if (!ipcr_open || len == 0u || len > WIFI_IPCR_BUF_SIZE) {
+		return false;
+	}
+	lck_mtx_lock(&qrtr_tx_lock);
+	slot = ch20_tx_slot;
+	ch20_tx_slot = (ch20_tx_slot + 1u) % WIFI_IPCR_BUFS;
+	off = OFF_CH20_TX_BUF + slot * WIFI_IPCR_BUF_SIZE;
+	tx_buf = (uint8_t *)pool_va(off);
+	memcpy(tx_buf, data, len);
+	FlushPoC_DcacheRegion((vm_offset_t)tx_buf, len);
+
+	before = ch20_tx_done;
+	tre = &ch20[ch20_wp_idx];
+	tre->ptr = WIFI_IOVA_BASE + off;
+	tre->dword[0] = len;
+	tre->dword[1] = (MHI_PKT_TYPE_TRANSFER << 16) | (1u << 9); /* IEOT */
+	FlushPoC_DcacheRegion((vm_offset_t)tre, sizeof(*tre));
+
+	ch20_wp_idx = (ch20_wp_idx + 1u) % WIFI_IPCR_RING_ELS;
+	ch_ctxt[20].wp = ch_ctxt[20].rbase + (uint64_t)ch20_wp_idx * sizeof(struct mhi_tre);
+	FlushPoC_DcacheRegion((vm_offset_t)&ch_ctxt[20], sizeof(struct mhi_chan_ctxt));
+	__asm__ volatile ("dsb sy" ::: "memory");
+	mhi_ring_db(mhi_chdboff + 8u * 20u, ch_ctxt[20].wp);
+
+	for (unsigned ms = 0; ms < 500u && !stopping; ms++) {
+		if (ch20_tx_done != before) {
+			done = true;
+			break;
+		}
+		sleep_ms(1);
+	}
+	lck_mtx_unlock(&qrtr_tx_lock);
+	if (!done) {
+		tell("qrtr: ch20 tx timeout (len=%u)\n", len);
+	}
+	return done;
+}
+
+static int
+pcie_qrtr_out_packet(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to_port,
+    const void *data, uint32_t length)
+{
+	uint32_t padded = (length + 3u) & ~3u;
+	uint8_t *packet;
+	struct qrtr_header h;
+	bool ok;
+
+	if (length == 0u || length > HAKIOS_QRTR_MAX || sizeof(h) + padded > WIFI_IPCR_BUF_SIZE) {
+		return EMSGSIZE;
+	}
+	packet = kalloc_data(sizeof(h) + padded, Z_WAITOK | Z_ZERO);
+	if (packet == NULL) {
+		return ENOMEM;
+	}
+	bzero(&h, sizeof(h));
+	h.version = 1u;
+	h.type = type;
+	h.from_node = QRTR_US;
+	h.from_port = from_port;
+	h.size = length;
+	h.to_node = to_node;
+	h.to_port = to_port;
+	memcpy(packet, &h, sizeof(h));
+	memcpy(packet + sizeof(h), data, length);
+	ok = pcie_mhi_ipcr_send(packet, (uint32_t)sizeof(h) + padded);
+	kfree_data(packet, sizeof(h) + padded);
+	return ok ? 0 : EIO;
+}
+
+static bool
+pcie_qrtr_matches(uint32_t service, uint32_t instance, unsigned idx)
+{
+	return qrtr_servers[idx].there && qrtr_servers[idx].service == service &&
+	    (instance == 0u || qrtr_servers[idx].instance == instance);
+}
+
+static void
+pcie_qrtr_notify_server(bool arrived, uint32_t service, uint32_t instance, uint32_t node, uint32_t port)
+{
+	for (unsigned p = 0; p < sizeof(qrtr_ports) / sizeof(qrtr_ports[0]); p++) {
+		hakios_qrtr_server_t cb = NULL;
+		void *ctx = NULL;
+
+		lck_mtx_lock(&qrtr_lock);
+		if (qrtr_ports[p].number != 0u && qrtr_ports[p].server != NULL) {
+			for (unsigned l = 0; l < 4; l++) {
+				if (qrtr_ports[p].lookups[l].asked &&
+				    qrtr_ports[p].lookups[l].service == service &&
+				    (qrtr_ports[p].lookups[l].instance == 0u ||
+				     qrtr_ports[p].lookups[l].instance == instance)) {
+					cb = qrtr_ports[p].server;
+					ctx = qrtr_ports[p].context;
+					break;
+				}
+			}
+		}
+		lck_mtx_unlock(&qrtr_lock);
+		if (cb != NULL) {
+			lck_mtx_lock(&qrtr_calling);
+			cb(ctx, arrived, service, instance & 0xffu, instance >> 8, node, port);
+			lck_mtx_unlock(&qrtr_calling);
+		}
+	}
+}
+
+static void
+pcie_qrtr_control(const struct qrtr_header *h, const struct qrtr_control *c)
+{
+	struct qrtr_control hello;
+	int found = -1;
+
+	bzero(&hello, sizeof(hello));
+	hello.command = QRTR_HELLO;
+
+	switch (c->command) {
+	case QRTR_HELLO:
+		if (qrtr_hellos++ == 0u) {
+			int err = pcie_qrtr_out_packet(QRTR_HELLO, QRTR_CONTROL, h->from_node,
+			    QRTR_CONTROL, &hello, sizeof(hello));
+
+			tell("qrtr: HELLO from node %u; reply %s\n", h->from_node, err == 0 ? "SENT" : "FAILED");
+		}
+		break;
+	case QRTR_NEW_SERVER:
+		lck_mtx_lock(&qrtr_lock);
+		for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
+			if (qrtr_servers[i].there && qrtr_servers[i].node == c->words[2] &&
+			    qrtr_servers[i].port == c->words[3]) {
+				found = (int)i;
+				break;
+			}
+			if (!qrtr_servers[i].there && found < 0) {
+				found = (int)i;
+			}
+		}
+		if (found >= 0) {
+			qrtr_servers[found].there = true;
+			qrtr_servers[found].service = c->words[0];
+			qrtr_servers[found].instance = c->words[1];
+			qrtr_servers[found].node = c->words[2];
+			qrtr_servers[found].port = c->words[3];
+		}
+		lck_mtx_unlock(&qrtr_lock);
+		tell("qrtr: NEW_SERVER svc=%u(%#x) inst=%#x node=%u port=%u\n",
+		    c->words[0], c->words[0], c->words[1], c->words[2], c->words[3]);
+		pcie_qrtr_notify_server(true, c->words[0], c->words[1], c->words[2], c->words[3]);
+		break;
+	case QRTR_DEL_SERVER:
+		lck_mtx_lock(&qrtr_lock);
+		for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
+			if (qrtr_servers[i].there && qrtr_servers[i].node == c->words[2] &&
+			    qrtr_servers[i].port == c->words[3]) {
+				qrtr_servers[i].there = false;
+				break;
+			}
+		}
+		lck_mtx_unlock(&qrtr_lock);
+		tell("qrtr: DEL_SERVER svc=%u node=%u port=%u\n", c->words[0], c->words[2], c->words[3]);
+		pcie_qrtr_notify_server(false, c->words[0], c->words[1], c->words[2], c->words[3]);
+		break;
+	default:
+		tell("qrtr: control cmd=%u from %u:%u w=%#x/%#x/%#x/%#x\n",
+		    c->command, h->from_node, h->from_port, c->words[0], c->words[1], c->words[2], c->words[3]);
+		break;
+	}
+}
+
+static void
+pcie_qrtr_handle_rx(const uint8_t *data, uint32_t length)
+{
+	struct qrtr_header h;
+	uint32_t at = 0;
+	hakios_qrtr_receive_t rx_cb = NULL;
+	void *rx_ctx = NULL;
+
+	if (qrtr_frame(data, length, &h, &at) != QRTR_FRAME_OK) {
+		uint32_t w0 = 0u, w1 = 0u;
+
+		if (length >= 4u) memcpy(&w0, data, 4u);
+		if (length >= 8u) memcpy(&w1, data + 4u, 4u);
+		tell("qrtr: bad/short frame len=%u w0=%#x w1=%#x\n", length, w0, w1);
+		return;
+	}
+	if (qrtr_peer == 0u) {
+		qrtr_peer = h.from_node;
+	}
+	if (h.type == QRTR_RESUME_TX) {
+		return;
+	}
+	if (h.confirm) {
+		struct qrtr_control resume;
+
+		bzero(&resume, sizeof(resume));
+		resume.command = QRTR_RESUME_TX;
+		resume.words[0] = h.to_node;
+		resume.words[1] = h.to_port;
+		pcie_qrtr_out_packet(QRTR_RESUME_TX, h.to_port, h.from_node, h.from_port,
+		    &resume, sizeof(resume));
+	}
+	if (h.to_port == QRTR_CONTROL) {
+		struct qrtr_control c;
+
+		bzero(&c, sizeof(c));
+		memcpy(&c, data + at, h.size < sizeof(c) ? h.size : sizeof(c));
+		pcie_qrtr_control(&h, &c);
+		return;
+	}
+	lck_mtx_lock(&qrtr_lock);
+	for (unsigned p = 0; p < sizeof(qrtr_ports) / sizeof(qrtr_ports[0]); p++) {
+		if (qrtr_ports[p].number == h.to_port && h.type == QRTR_DATA) {
+			rx_cb = qrtr_ports[p].receive;
+			rx_ctx = qrtr_ports[p].context;
+			break;
+		}
+	}
+	lck_mtx_unlock(&qrtr_lock);
+	if (rx_cb != NULL) {
+		lck_mtx_lock(&qrtr_calling);
+		rx_cb(rx_ctx, h.from_node, h.from_port, data + at, h.size);
+		lck_mtx_unlock(&qrtr_calling);
+	}
+}
+
+static void
+pcie_qrtr_fresh(void)
+{
+	for (unsigned p = 0; p < sizeof(qrtr_ports) / sizeof(qrtr_ports[0]); p++) {
+		for (unsigned l = 0; l < 4; l++) {
+			hakios_qrtr_server_t cb;
+			uint32_t svc, inst;
+			void *ctx;
+
+			lck_mtx_lock(&qrtr_lock);
+			if (qrtr_ports[p].number == 0u || !qrtr_ports[p].lookups[l].fresh) {
+				lck_mtx_unlock(&qrtr_lock);
+				continue;
+			}
+			qrtr_ports[p].lookups[l].fresh = false;
+			cb = qrtr_ports[p].server;
+			svc = qrtr_ports[p].lookups[l].service;
+			inst = qrtr_ports[p].lookups[l].instance;
+			ctx = qrtr_ports[p].context;
+			lck_mtx_unlock(&qrtr_lock);
+			if (cb == NULL) {
+				continue;
+			}
+			for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
+				if (pcie_qrtr_matches(svc, inst, i)) {
+					lck_mtx_lock(&qrtr_calling);
+					cb(ctx, true, qrtr_servers[i].service,
+					    qrtr_servers[i].instance & 0xffu,
+					    qrtr_servers[i].instance >> 8,
+					    qrtr_servers[i].node, qrtr_servers[i].port);
+					lck_mtx_unlock(&qrtr_calling);
+				}
+			}
+		}
+	}
+}
+
+static void
+pcie_ch21_repost(uint64_t buf_iova)
+{
+	struct mhi_chan_ctxt *ch_ctxt = (struct mhi_chan_ctxt *)pool_va(OFF_CHAN_CTXT);
+	struct mhi_tre *ch21 = (struct mhi_tre *)pool_va(OFF_CH21_RING);
+	struct mhi_tre *tre = &ch21[ch21_wp_idx];
+
+	tre->ptr = buf_iova;
+	tre->dword[0] = WIFI_IPCR_BUF_SIZE;
+	tre->dword[1] = (MHI_PKT_TYPE_TRANSFER << 16) | (1u << 9); /* IEOT */
+	FlushPoC_DcacheRegion((vm_offset_t)tre, sizeof(*tre));
+	ch21_wp_idx = (ch21_wp_idx + 1u) % WIFI_IPCR_RING_ELS;
+	ch_ctxt[21].wp = ch_ctxt[21].rbase + (uint64_t)ch21_wp_idx * sizeof(struct mhi_tre);
+	FlushPoC_DcacheRegion((vm_offset_t)&ch_ctxt[21], sizeof(struct mhi_chan_ctxt));
+	__asm__ volatile ("dsb sy" ::: "memory");
+	mhi_ring_db(mhi_chdboff + 8u * 21u, ch_ctxt[21].wp);
+}
+
+static void
+pcie_qrtr_thread(__unused void *param, __unused wait_result_t result)
+{
+	struct mhi_tre *ch21 = (struct mhi_tre *)pool_va(OFF_CH21_RING);
+	const uint64_t ring_base = WIFI_IOVA_BASE + OFF_CH21_RING;
+	const uint64_t ring_end = ring_base + (uint64_t)WIFI_IPCR_RING_ELS * sizeof(struct mhi_tre);
+	const uint64_t rx_base = WIFI_IOVA_BASE + OFF_CH21_RX_BUF;
+	const uint64_t rx_end = rx_base + (uint64_t)WIFI_IPCR_BUFS * WIFI_IPCR_BUF_SIZE;
+
+	qrtr_thread_is = current_thread();
+	while (qrtr_thread_wanted && !stopping) {
+		drain_er(0, false, NULL, NULL, NULL, NULL, NULL);
+		for (unsigned burst = 0; burst < 32u; burst++) {
+			uint32_t t_ch = 0xffu, t_len = 0u;
+			uint64_t t_ptr = 0u;
+
+			if (drain_er(1, false, NULL, NULL, &t_ch, &t_len, &t_ptr) == 0u) {
+				break;
+			}
+			if (t_ch == 20u) {
+				ch20_tx_done++;
+			} else if (t_ch == 21u && t_ptr >= ring_base && t_ptr < ring_end) {
+				uint32_t idx = (uint32_t)((t_ptr - ring_base) / sizeof(struct mhi_tre));
+				uint64_t buf_iova;
+				uint32_t max_len;
+				uint8_t *rx_va;
+
+				dcache_civac((vm_offset_t)&ch21[idx], sizeof(struct mhi_tre));
+				buf_iova = ch21[idx].ptr;
+				if (buf_iova >= rx_base && buf_iova < rx_end) {
+					max_len = (t_len <= WIFI_IPCR_BUF_SIZE) ? t_len : WIFI_IPCR_BUF_SIZE;
+					rx_va = (uint8_t *)pool_va((uint32_t)(buf_iova - WIFI_IOVA_BASE));
+					dcache_civac((vm_offset_t)rx_va, max_len);
+					pcie_qrtr_handle_rx(rx_va, max_len);
+					pcie_ch21_repost(buf_iova);
+				} else {
+					tell("qrtr: ch21 bad buf_iova=%#llx (tre_idx=%u)\n",
+					    (unsigned long long)buf_iova, idx);
+				}
+			}
+		}
+		pcie_qrtr_fresh();
+		sleep_ms(1);
+	}
+	qrtr_thread_is = THREAD_NULL;
+	qrtr_thread_running = false;
+	thread_terminate(current_thread());
+}
+
+static struct hakios_qrtr_port *
+pcie_qrtr_open(hakios_qrtr_receive_t receive, hakios_qrtr_server_t server, void *context)
+{
+	struct hakios_qrtr_port *port = NULL;
+
+	lck_mtx_lock(&qrtr_lock);
+	for (unsigned p = 0; p < sizeof(qrtr_ports) / sizeof(qrtr_ports[0]); p++) {
+		if (qrtr_ports[p].number == 0u) {
+			port = &qrtr_ports[p];
+			bzero(port, sizeof(*port));
+			port->number = qrtr_next_port++;
+			port->receive = receive;
+			port->server = server;
+			port->context = context;
+			break;
+		}
+	}
+	lck_mtx_unlock(&qrtr_lock);
+	return port;
+}
+
+static int
+pcie_qrtr_send(struct hakios_qrtr_port *port, uint32_t node, uint32_t to, const void *data, size_t length)
+{
+	if (port == NULL || port->number == 0u || length > HAKIOS_QRTR_MAX) {
+		return EINVAL;
+	}
+	return pcie_qrtr_out_packet(QRTR_DATA, port->number, node, to, data, (uint32_t)length);
+}
+
+static int
+pcie_qrtr_lookup(struct hakios_qrtr_port *port, uint32_t service, uint32_t version, uint32_t instance)
+{
+	int err = ENOSPC;
+
+	lck_mtx_lock(&qrtr_lock);
+	for (unsigned l = 0; l < 4 && port != NULL && port->number != 0u; l++) {
+		if (!port->lookups[l].asked) {
+			port->lookups[l].service = service;
+			port->lookups[l].instance = (instance != 0u) ? ((version & 0xffu) | (instance << 8)) : 0u;
+			port->lookups[l].asked = true;
+			port->lookups[l].fresh = true;
+			err = 0;
+			break;
+		}
+	}
+	lck_mtx_unlock(&qrtr_lock);
+	return err;
+}
+
+static void
+pcie_qrtr_close(struct hakios_qrtr_port *port)
+{
+	uint32_t pnum;
+	bool outside = (current_thread() != qrtr_thread_is);
+
+	if (port == NULL || port->number == 0u) {
+		return;
+	}
+	if (outside) {
+		lck_mtx_lock(&qrtr_calling);
+	}
+	lck_mtx_lock(&qrtr_lock);
+	pnum = port->number;
+	port->number = 0u;
+	lck_mtx_unlock(&qrtr_lock);
+	if (outside) {
+		lck_mtx_unlock(&qrtr_calling);
+	}
+	if (qrtr_peer != 0u && ipcr_open) {
+		struct qrtr_control gone;
+
+		bzero(&gone, sizeof(gone));
+		gone.command = QRTR_DEL_CLIENT;
+		gone.words[0] = QRTR_US;
+		gone.words[1] = pnum;
+		pcie_qrtr_out_packet(QRTR_DEL_CLIENT, pnum, qrtr_peer, QRTR_CONTROL, &gone, sizeof(gone));
+	}
+}
+
+static const struct hakios_qrtr_ops pcie_qrtr_ops = {
+	.open = pcie_qrtr_open,
+	.send = pcie_qrtr_send,
+	.lookup = pcie_qrtr_lookup,
+	.close = pcie_qrtr_close,
+};
+
+/* ---- Dynamic SMMU mapping & exports for board/wifi.c --------------------------------------------- */
+
+bool
+hakios_pcie_qca6490_radio_window(uint64_t *physical, uint64_t *size)
+{
+	if (!started) {
+		return false;
+	}
+	*physical = BAR0_WIN_PHYS;
+	*size = BAR0_WIN_SIZE;
+	return true;
+}
+
+bool
+hakios_pcie_qca6490_is_up(void)
+{
+	return mhi_amss_up && ipcr_open;
+}
+
+bool
+hakios_pcie_qca6490_radio_map(uint64_t phys, uint64_t size, unsigned long long *address)
+{
+	uint64_t span, iova;
+	uint64_t *l2;
+
+	if (!smmu_on || smmu_tables == 0 || size == 0u || address == NULL) {
+		return false;
+	}
+	if ((phys & 0xfffu) != 0u) {
+		tell("radio_map: unaligned phys=%#llx\n", (unsigned long long)phys);
+		return false;
+	}
+	span = (size + 0x1fffffull) & ~0x1fffffull;
+	if (radio_iova_next + span > WIFI_RADIO_IOVA_END) {
+		tell("radio_map: out of IOVA space (next=%#llx span=%#llx)\n",
+		    (unsigned long long)radio_iova_next, (unsigned long long)span);
+		return false;
+	}
+	iova = radio_iova_next;
+	l2 = (uint64_t *)(smmu_tables + 4096u);
+
+	lck_mtx_lock(&hakios_smmu_lock);
+	if ((phys & 0x1fffffull) == 0u && (size & 0x1fffffull) == 0u) {
+		uint32_t blocks = (uint32_t)(span >> 21);
+
+		for (uint32_t b = 0; b < blocks; b++) {
+			uint32_t idx = (uint32_t)(((iova + ((uint64_t)b << 21)) >> 21) & 0x1ffu);
+
+			l2[idx] = (phys + ((uint64_t)b << 21)) | SMMU_BLOCK_NC;
+		}
+		FlushPoC_DcacheRegion((vm_offset_t)l2, 4096u);
+	} else {
+		uint32_t n_l3 = (uint32_t)(span >> 21);
+		uint64_t mapped_end = (size + 0xfffu) & ~0xfffu;
+
+		if (extra_l3_count + n_l3 > WIFI_EXTRA_L3_MAX) {
+			lck_mtx_unlock(&hakios_smmu_lock);
+			tell("radio_map: out of extra L3 tables (%u + %u)\n", extra_l3_count, n_l3);
+			return false;
+		}
+		for (uint32_t t = 0; t < n_l3; t++) {
+			vm_offset_t l3_va = 0;
+			uint64_t *l3;
+			uint32_t l2_idx = (uint32_t)(((iova + ((uint64_t)t << 21)) >> 21) & 0x1ffu);
+
+			if (kmem_alloc(kernel_map, &l3_va, 4096u,
+			    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+				lck_mtx_unlock(&hakios_smmu_lock);
+				tell("radio_map: L3 alloc failed\n");
+				return false;
+			}
+			extra_l3_tables[extra_l3_count++] = l3_va;
+			l3 = (uint64_t *)l3_va;
+			for (uint32_t p = 0; p < 512u; p++) {
+				uint64_t off = ((uint64_t)t << 21) + ((uint64_t)p << 12);
+
+				if (off < mapped_end) {
+					l3[p] = (phys + off) | SMMU_PTE_NC;
+				}
+			}
+			FlushPoC_DcacheRegion(l3_va, 4096u);
+			l2[l2_idx] = kvtophys(l3_va) | 3ull;
+		}
+		FlushPoC_DcacheRegion((vm_offset_t)l2, 4096u);
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	smmu_wr(smmu_ctx_base + SMMU_CB_TLBIASID, smmu_ctx);
+	smmu_wr(smmu_ctx_base + SMMU_CB_TLBSYNC, 1u);
+	for (unsigned ms = 0; (smmu_rd(smmu_ctx_base + SMMU_CB_TLBSTATUS) & 1u) != 0; ms++) {
+		if (ms >= 100u) {
+			lck_mtx_unlock(&hakios_smmu_lock);
+			tell("radio_map: SMMU TLBSYNC timeout\n");
+			return false;
+		}
+		sleep_ms(1);
+	}
+	lck_mtx_unlock(&hakios_smmu_lock);
+
+	radio_iova_next += span;
+	*address = iova;
+	tell("radio_map: phys=%#llx sz=%#llx -> iova=%#llx..%#llx (%s)\n",
+	    (unsigned long long)phys, (unsigned long long)size,
+	    (unsigned long long)iova, (unsigned long long)(iova + span - 1u),
+	    ((phys & 0x1fffffull) == 0u && (size & 0x1fffffull) == 0u) ? "2MiB" : "4KiB");
+	return true;
+}
+
+/* ---- QMI WLFW raw probe (for Step 9) -------------------------------------------------------------- */
+
+static volatile uint16_t probe_got_msg;
+static volatile uint32_t probe_got_len;
+static volatile bool probe_got_mem_ind;
+static uint8_t probe_rx_buf[2048];
+static uint8_t probe_mem_ind_buf[1024];
+static uint32_t probe_mem_ind_len;
+
+static void
+probe_qmi_rx(__unused void *ctx, __unused uint32_t node, __unused uint32_t port,
+    const void *data, size_t len)
+{
+	const uint8_t *b = (const uint8_t *)data;
+	uint8_t flags;
+	uint16_t msg_id, msg_len;
+
+	if (len < 7u) {
+		return;
+	}
+	flags = b[0];
+	memcpy(&msg_id, b + 3u, 2u);
+	memcpy(&msg_len, b + 5u, 2u);
+	if (flags == QMI_CTL_IND && msg_id == QMI_WLFW_REQUEST_MEM_IND) {
+		uint32_t cp = (len < sizeof(probe_mem_ind_buf)) ? (uint32_t)len : (uint32_t)sizeof(probe_mem_ind_buf);
+
+		memcpy(probe_mem_ind_buf, b, cp);
+		probe_mem_ind_len = cp;
+		probe_got_mem_ind = true;
+		tell("qmi-probe: got IND msg=%#x len=%u (REQUEST_MEM_IND!)\n", msg_id, msg_len);
+	} else if (flags == QMI_CTL_RESP) {
+		uint32_t cp = (len < sizeof(probe_rx_buf)) ? (uint32_t)len : (uint32_t)sizeof(probe_rx_buf);
+
+		memcpy(probe_rx_buf, b, cp);
+		probe_got_len = cp;
+		probe_got_msg = msg_id;
+	} else {
+		tell("qmi-probe: rx flags=%u msg=%#x len=%u\n", flags, msg_id, msg_len);
+	}
+}
+
+static void
+probe_dump_tlvs(const char *tag, const uint8_t *buf, uint32_t total_len)
+{
+	uint32_t pos = 7u;
+
+	while (pos + 3u <= total_len) {
+		uint8_t t = buf[pos];
+		uint16_t l;
+
+		memcpy(&l, buf + pos + 1u, 2u);
+		pos += 3u;
+		if (pos + l > total_len) {
+			break;
+		}
+		if (t == 0x02u && l == 4u) {
+			uint16_t res, err;
+
+			memcpy(&res, buf + pos, 2u);
+			memcpy(&err, buf + pos + 2u, 2u);
+			tell("qmi-probe: %s TLV 0x02 result=%u error=%u(%#x)\n", tag, res, err, err);
+		} else if (t == 0x11u && l >= 8u && strcmp(tag, "CAP") == 0) {
+			uint32_t cid, cfam;
+
+			memcpy(&cid, buf + pos, 4u);
+			memcpy(&cfam, buf + pos + 4u, 4u);
+			tell("qmi-probe: CAP TLV 0x11 chip_id=%#x chip_family=%#x\n", cid, cfam);
+		} else if (t == 0x12u && l >= 4u && strcmp(tag, "CAP") == 0) {
+			uint32_t bid;
+
+			memcpy(&bid, buf + pos, 4u);
+			tell("qmi-probe: CAP TLV 0x12 board_id=%#x -> bdwlan.e%02x\n", bid, bid & 0xffu);
+		} else if (t == 0x13u && l >= 4u && strcmp(tag, "CAP") == 0) {
+			uint32_t sid;
+
+			memcpy(&sid, buf + pos, 4u);
+			tell("qmi-probe: CAP TLV 0x13 soc_id=%#x\n", sid);
+		} else if (t == 0x14u && l >= 4u && strcmp(tag, "CAP") == 0) {
+			uint32_t fwv;
+			char ts[64];
+			uint32_t tslen = (l > 4u) ? (l - 4u) : 0u;
+
+			memcpy(&fwv, buf + pos, 4u);
+			if (tslen >= sizeof(ts)) tslen = sizeof(ts) - 1u;
+			bzero(ts, sizeof(ts));
+			if (tslen > 0u) memcpy(ts, buf + pos + 4u, tslen);
+			tell("qmi-probe: CAP TLV 0x14 fw_version=%#x ts='%s'\n", fwv, ts);
+		} else if (t == 0x01u && strcmp(tag, "REQ_MEM") == 0 && l >= 1u) {
+			uint8_t cnt = buf[pos];
+			uint32_t cur = pos + 1u;
+			uint64_t tot = 0;
+
+			tell("qmi-probe: REQ_MEM count=%u (tlv_len=%u)\n", cnt, l);
+			for (unsigned i = 0; i < cnt && cur + 12u <= pos + l; i++) {
+				uint64_t sz;
+				uint32_t mtype;
+
+				memcpy(&sz, buf + cur, 8u);
+				memcpy(&mtype, buf + cur + 8u, 4u);
+				cur += 12u;
+				tot += sz;
+				tell("qmi-probe:   seg[%u] type=%u size=%llu (%llu KiB)\n",
+				    i, mtype, (unsigned long long)sz, (unsigned long long)(sz >> 10));
+			}
+			tell("qmi-probe:   total=%llu (%llu MiB)\n",
+			    (unsigned long long)tot, (unsigned long long)(tot >> 20));
+		} else {
+			uint32_t show = (l < 16u) ? l : 16u;
+			char hex[64];
+			int hp = 0;
+
+			bzero(hex, sizeof(hex));
+			for (uint32_t i = 0; i < show && hp < (int)sizeof(hex) - 4; i++) {
+				hp += snprintf(hex + hp, sizeof(hex) - (size_t)hp, "%02x", buf[pos + i]);
+			}
+			tell("qmi-probe: %s TLV %#x len=%u data=%s%s\n", tag, t, l, hex, l > 16u ? "..." : "");
+		}
+		pos += l;
+	}
+}
+
+static bool
+probe_qmi_send_wait(struct hakios_qrtr_port *port, uint32_t node, uint32_t dport,
+    uint16_t txn, uint16_t msg_id, const uint8_t *tlvs, uint16_t tlv_len, const char *tag)
+{
+	uint8_t msg[128];
+
+	if (7u + tlv_len > sizeof(msg)) {
+		return false;
+	}
+	msg[0] = 0u; /* request */
+	memcpy(msg + 1u, &txn, 2u);
+	memcpy(msg + 3u, &msg_id, 2u);
+	memcpy(msg + 5u, &tlv_len, 2u);
+	if (tlv_len > 0u && tlvs != NULL) {
+		memcpy(msg + 7u, tlvs, tlv_len);
+	}
+	probe_got_msg = 0u;
+	probe_got_len = 0u;
+	if (pcie_qrtr_send(port, node, dport, msg, 7u + tlv_len) != 0) {
+		tell("qmi-probe: %s send failed\n", tag);
+		return false;
+	}
+	for (unsigned ms = 0; ms < 2000u && !stopping; ms += 10u) {
+		if (probe_got_msg == msg_id) {
+			probe_dump_tlvs(tag, probe_rx_buf, probe_got_len);
+			return true;
+		}
+		sleep_ms(10);
+	}
+	tell("qmi-probe: %s timeout waiting for resp msg=%#x\n", tag, msg_id);
+	return false;
 }
 
 static bool
@@ -1799,17 +2550,22 @@ mhi_start_channel(uint32_t chid, uint32_t dir, uint32_t ring_off, uint32_t els)
 }
 
 static bool
-step9_mhi_ipcr_probe(void)
+step9_start_ipcr_and_probe(bool do_qmi_probe)
 {
-	struct mhi_chan_ctxt *ch_ctxt = (struct mhi_chan_ctxt *)pool_va(OFF_CHAN_CTXT);
-	struct mhi_tre *ch20 = (struct mhi_tre *)pool_va(OFF_CH20_RING);
 	struct mhi_tre *ch21 = (struct mhi_tre *)pool_va(OFF_CH21_RING);
-	uint8_t *tx_buf = (uint8_t *)pool_va(OFF_CH20_TX_BUF);
-	struct qrtr_header qh;
-	struct qrtr_control qc;
-	uint32_t rx_count = 0, tx_count = 0;
+	struct mhi_chan_ctxt *ch_ctxt = (struct mhi_chan_ctxt *)pool_va(OFF_CHAN_CTXT);
+	struct qrtr_control hello;
+	thread_t th;
+	uint32_t wlfw_node = 0u, wlfw_port = 0u;
+	bool found_wlfw = false;
 
-	/* Re-ring ER1/ER2 DBs in case AMSS expects fresh wake after transition. */
+	bzero(qrtr_servers, sizeof(qrtr_servers));
+	bzero(qrtr_ports, sizeof(qrtr_ports));
+	qrtr_peer = 0u;
+	qrtr_hellos = 0u;
+	ch20_tx_slot = 0u;
+	ch20_tx_done = 0u;
+
 	drain_er(0, true, NULL, NULL, NULL, NULL, NULL);
 	if (!mhi_start_channel(20u, MHI_CH_TYPE_OUTBOUND, OFF_CH20_RING, WIFI_IPCR_RING_ELS)) {
 		return false;
@@ -1818,7 +2574,7 @@ step9_mhi_ipcr_probe(void)
 		return false;
 	}
 
-	/* Queue 8 RX TREs on CH21 (INBOUND IPCR). */
+	/* Queue 8 x 16 KiB RX TREs on CH21 (INBOUND IPCR). */
 	for (unsigned k = 0; k < WIFI_IPCR_BUFS; k++) {
 		struct mhi_tre *tre = &ch21[ch21_wp_idx];
 		uint64_t buf_iova = WIFI_IOVA_BASE + OFF_CH21_RX_BUF + (uint64_t)k * WIFI_IPCR_BUF_SIZE;
@@ -1831,89 +2587,107 @@ step9_mhi_ipcr_probe(void)
 	}
 	ch_ctxt[21].wp = ch_ctxt[21].rbase + (uint64_t)ch21_wp_idx * sizeof(struct mhi_tre);
 	FlushPoC_DcacheRegion((vm_offset_t)&ch_ctxt[21], sizeof(struct mhi_chan_ctxt));
+	__asm__ volatile ("dsb sy" ::: "memory");
 	mhi_ring_db(mhi_chdboff + 8u * 21u, ch_ctxt[21].wp);
 
-	/* Send QRTR v1 HELLO (type=QRTR_HELLO=2, cmd=2) on CH20 (OUTBOUND IPCR). */
-	bzero(&qh, sizeof(qh));
-	bzero(&qc, sizeof(qc));
-	qh.version = 1u;
-	qh.type = QRTR_HELLO;
-	qh.from_node = QRTR_US;
-	qh.from_port = QRTR_CONTROL;
-	qh.size = (uint32_t)sizeof(qc);
-	qh.to_node = 0u;
-	qh.to_port = QRTR_CONTROL;
-	qc.command = QRTR_HELLO;
-	memcpy(tx_buf, &qh, sizeof(qh));
-	memcpy(tx_buf + sizeof(qh), &qc, sizeof(qc));
-	FlushPoC_DcacheRegion((vm_offset_t)tx_buf, sizeof(qh) + sizeof(qc));
-
-	{
-		struct mhi_tre *tre = &ch20[ch20_wp_idx];
-
-		tre->ptr = WIFI_IOVA_BASE + OFF_CH20_TX_BUF;
-		tre->dword[0] = (uint32_t)(sizeof(qh) + sizeof(qc));
-		tre->dword[1] = (MHI_PKT_TYPE_TRANSFER << 16) | (1u << 9); /* IEOT */
-		FlushPoC_DcacheRegion((vm_offset_t)tre, sizeof(*tre));
-		ch20_wp_idx = (ch20_wp_idx + 1u) % WIFI_IPCR_RING_ELS;
-		ch_ctxt[20].wp = ch_ctxt[20].rbase + (uint64_t)ch20_wp_idx * sizeof(struct mhi_tre);
-		FlushPoC_DcacheRegion((vm_offset_t)&ch_ctxt[20], sizeof(struct mhi_chan_ctxt));
-		mhi_ring_db(mhi_chdboff + 8u * 20u, ch_ctxt[20].wp);
+	ipcr_open = true;
+	qrtr_thread_wanted = true;
+	qrtr_thread_running = true;
+	if (kernel_thread_start(pcie_qrtr_thread, NULL, &th) != KERN_SUCCESS) {
+		qrtr_thread_wanted = false;
+		qrtr_thread_running = false;
+		ipcr_open = false;
+		tell("step 9: failed to start QRTR thread\n");
+		return false;
 	}
-	tell("step 9: queued %u RX bufs on ch21, sent QRTR HELLO (%u bytes) on ch20\n",
-	    WIFI_IPCR_BUFS, (uint32_t)(sizeof(qh) + sizeof(qc)));
+	thread_set_thread_name(th, "wifi-pcie-qrtr");
+	thread_deallocate(th);
 
-	for (unsigned ms = 0; ms < 3000u; ms += 10u) {
-		drain_er(0, true, NULL, NULL, NULL, NULL, NULL);
-		for (unsigned burst = 0; burst < 16u; burst++) {
-			uint32_t t_ch = 0xffu, t_len = 0u;
-			uint64_t t_ptr = 0u;
+	hakios_qmi_set_transport(&pcie_qrtr_ops);
 
-			if (drain_er(1, true, NULL, NULL, &t_ch, &t_len, &t_ptr) == 0u) {
+	/* Broadcast QRTR v1 HELLO (type=2, cmd=2). */
+	bzero(&hello, sizeof(hello));
+	hello.command = QRTR_HELLO;
+	if (pcie_qrtr_out_packet(QRTR_HELLO, QRTR_CONTROL, 0u, QRTR_CONTROL, &hello, sizeof(hello)) != 0) {
+		tell("step 9: QRTR HELLO send failed\n");
+		return false;
+	}
+	tell("step 9: IPCR ch20/21 up, QRTR thread running, HELLO sent\n");
+
+	/* Wait up to 2 s for WLFW (service 0x45 = 69) to announce itself. */
+	for (unsigned ms = 0; ms < 2000u && !stopping; ms += 20u) {
+		lck_mtx_lock(&qrtr_lock);
+		for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
+			if (qrtr_servers[i].there && qrtr_servers[i].service == WLFW_SERVICE_ID) {
+				wlfw_node = qrtr_servers[i].node;
+				wlfw_port = qrtr_servers[i].port;
+				found_wlfw = true;
 				break;
 			}
-			if (t_ch == 20u) {
-				tx_count++;
-			} else if (t_ch == 21u && t_ptr >= WIFI_IOVA_BASE + OFF_CH21_RX_BUF &&
-			    t_ptr < WIFI_IOVA_BASE + OFF_CH21_RX_BUF + WIFI_IPCR_BUFS * WIFI_IPCR_BUF_SIZE) {
-				uint32_t rx_end = OFF_CH21_RX_BUF + WIFI_IPCR_BUFS * WIFI_IPCR_BUF_SIZE;
-				uint32_t off = (uint32_t)(t_ptr - WIFI_IOVA_BASE);
-				uint32_t max_len = (t_len < rx_end - off) ? t_len : (rx_end - off);
-				const uint8_t *pkt = (const uint8_t *)pool_va(off);
-				struct qrtr_header rh;
-				uint32_t at = 0;
-
-				if (max_len > WIFI_IPCR_BUF_SIZE) {
-					max_len = WIFI_IPCR_BUF_SIZE;
-				}
-				dcache_civac((vm_offset_t)pkt, max_len);
-				rx_count++;
-				if (qrtr_frame(pkt, max_len, &rh, &at) == QRTR_FRAME_OK) {
-					if (rh.type == QRTR_NEW_SERVER && rh.size >= sizeof(struct qrtr_control)) {
-						struct qrtr_control rc;
-
-						memcpy(&rc, pkt + at, sizeof(rc));
-						tell("step 9: QRTR NEW_SERVER svc=%u(%#x) inst=%#x node=%u port=%u\n",
-						    rc.words[0], rc.words[0], rc.words[1], rc.words[2], rc.words[3]);
-					} else {
-						tell("step 9: QRTR rx type=%u from=%u:%u to=%u:%u sz=%u (raw=%uB)\n",
-						    rh.type, rh.from_node, rh.from_port, rh.to_node, rh.to_port, rh.size, max_len);
-					}
-				} else {
-					uint32_t w0 = 0u, w1 = 0u;
-
-					if (max_len >= 4u) memcpy(&w0, pkt, 4u);
-					if (max_len >= 8u) memcpy(&w1, pkt + 4u, 4u);
-					tell("step 9: ch21 rx %uB (non-qrtr or partial) w0=%#x w1=%#x\n",
-					    max_len, w0, w1);
-				}
-			}
 		}
-		sleep_ms(10);
+		lck_mtx_unlock(&qrtr_lock);
+		if (found_wlfw) {
+			break;
+		}
+		sleep_ms(20);
+	}
+	if (!found_wlfw) {
+		tell("step 9: WLFW service %#x not seen in 2s\n", WLFW_SERVICE_ID);
+		smmu_check_fault("step9");
+		return false;
+	}
+	tell("step 9: WLFW found at node=%u port=%u\n", wlfw_node, wlfw_port);
+
+	if (do_qmi_probe) {
+		struct hakios_qrtr_port *port = pcie_qrtr_open(probe_qmi_rx, NULL, NULL);
+		static const uint8_t ind_tlvs[] = {
+			0x10u, 0x01u, 0x00u, 0x01u, /* fw_ready_enable */
+			0x13u, 0x01u, 0x00u, 0x01u, /* request_mem_enable */
+			0x14u, 0x01u, 0x00u, 0x01u, /* fw_mem_ready_enable */
+			0x15u, 0x01u, 0x00u, 0x01u, /* fw_init_done_enable */
+		};
+		static const uint8_t hcap_tlvs[] = {
+			0x10u, 0x04u, 0x00u, 0x01u, 0x00u, 0x00u, 0x00u, /* num_clients = 1 */
+		};
+
+		if (port == NULL) {
+			tell("qmi-probe: failed to open QRTR port\n");
+			return false;
+		}
+		probe_got_mem_ind = false;
+		probe_mem_ind_len = 0u;
+		probe_qmi_send_wait(port, wlfw_node, wlfw_port, 1u, QMI_WLFW_IND_REGISTER_REQ,
+		    ind_tlvs, (uint16_t)sizeof(ind_tlvs), "IND_REG");
+		probe_qmi_send_wait(port, wlfw_node, wlfw_port, 2u, QMI_WLFW_HOST_CAP_REQ,
+		    hcap_tlvs, (uint16_t)sizeof(hcap_tlvs), "HOST_CAP");
+		probe_qmi_send_wait(port, wlfw_node, wlfw_port, 3u, QMI_WLFW_CAP_REQ,
+		    NULL, 0u, "CAP");
+		for (unsigned ms = 0; ms < 2000u && !stopping && !probe_got_mem_ind; ms += 20u) {
+			sleep_ms(20);
+		}
+		if (probe_got_mem_ind) {
+			probe_dump_tlvs("REQ_MEM", probe_mem_ind_buf, probe_mem_ind_len);
+		} else {
+			tell("qmi-probe: no REQUEST_MEM_IND within 2s\n");
+		}
+		pcie_qrtr_close(port);
 	}
 	smmu_check_fault("step9");
-	tell("step 9: IPCR summary tx_compl=%u rx_pkts=%u; done\n", tx_count, rx_count);
-	return rx_count > 0u;
+	tell("step 9: done\n");
+	return true;
+}
+
+static bool
+step10_ath11k(void)
+{
+	int err;
+
+	tell("step 10: starting ath11k PCIe (hakios_lx_start)\n");
+	ath11k_running = true;
+	err = hakios_lx_start();
+	smmu_check_fault("step10");
+	tell("step 10: hakios_lx_start() returned %d\n", err);
+	return err == 0;
 }
 
 static void
@@ -1929,7 +2703,7 @@ pcie_thread(__unused void *param, __unused wait_result_t result)
 		sleep_ms(100);
 	}
 	if (!stopping) {
-		tell("starting Stage 2 probe up to step %u (bt=%u msi=%u fw_v1=%u fw_v2=%u)\n",
+		tell("starting Stage 3 probe up to step %u (bt=%u msi=%u fw_v1=%u fw_v2=%u)\n",
 		    max_step, bt_active, want_msi, force_fw_v1, force_fw_v2);
 		if (ok && max_step >= 1 && !stopping) ok = step1_map_and_inspect();
 		if (ok && max_step >= 2 && !stopping) ok = step2_power_and_gpio();
@@ -1939,8 +2713,9 @@ pcie_thread(__unused void *param, __unused wait_result_t result)
 		if (ok && max_step >= 6 && !stopping) ok = step6_ep_and_mhi();
 		if (ok && max_step >= 7 && !stopping) ok = step7_smmu_and_fw();
 		if (ok && max_step >= 8 && !stopping) ok = step8_mhi_boot_amss();
-		if (ok && max_step >= 9 && !stopping) ok = step9_mhi_ipcr_probe();
-		tell("Stage 2 probe finished: %s (target=%u)\n", ok ? "OK" : "FAILED", max_step);
+		if (ok && max_step >= 9 && !stopping) ok = step9_start_ipcr_and_probe(max_step == 9u);
+		if (ok && max_step >= 10 && !stopping) ok = step10_ath11k();
+		tell("Stage 3 probe finished: %s (target=%u)\n", ok ? "OK" : "FAILED", max_step);
 	}
 
 	lck_mtx_lock(&state_lock);
@@ -1960,8 +2735,8 @@ hakios_pcie_qca6490_init(void)
 	if (!PE_parse_boot_argn("wifi_pcie", &val, sizeof(val)) || val == 0) {
 		return;
 	}
-	if (val > 9u) {
-		val = 9u;
+	if (val > 10u) {
+		val = 10u;
 	}
 	target_step = val;
 	bt_active = 0;
@@ -1972,6 +2747,9 @@ hakios_pcie_qca6490_init(void)
 	PE_parse_boot_argn("wifi_pcie_msi", &want_msi, sizeof(want_msi));
 	PE_parse_boot_argn("wifi_fw_v1", &force_fw_v1, sizeof(force_fw_v1));
 	PE_parse_boot_argn("wifi_fw_v2", &force_fw_v2, sizeof(force_fw_v2));
+	if (target_step >= 10u) {
+		hakios_lx_net_early();
+	}
 	started = true;
 	torn_down = false;
 	stopping = false;

@@ -29,6 +29,31 @@ jobs:
           which ldid meson ninja
           which autoreconf automake gawk
 
+      - name: Cache ath11k upstream sources (Linux 7.0.14 + FreeBSD 15.1)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ../xnu-12377-hakios-deps/build/ath11k/linux-7.0.14.tar.xz
+            ../xnu-12377-hakios-deps/build/ath11k/freebsd-15.1-src.txz
+          key: ath11k-sources-linux7.0.14-freebsd15.1
+
+      - name: Build ath11k.o (Linux 7.0.14 + FreeBSD 15.1 LinuxKPI)
+        run: |
+          set -eo pipefail
+          XNU_SRC="$(cd .. && pwd)/xnu-12377-hakios"
+          XNUDEPS="$(cd .. && pwd)/xnu-12377-hakios-deps"
+          if [ ! -e "$XNU_SRC" ]; then
+            kernel/assemble.sh "$XNU_SRC"
+          else
+            kernel/assemble.sh --update "$XNU_SRC"
+          fi
+          mkdir -p "$XNUDEPS/host/bin"
+          ln -sfn "$(/usr/bin/xcrun --sdk iphoneos --find ld)" "$XNUDEPS/host/bin/ld64"
+          PATH="$(brew --prefix coreutils)/libexec/gnubin:$PATH:$(brew --prefix llvm)/bin" kernel/lx/build.sh
+          test -f "$XNUDEPS/build/ath11k/out/ath11k.o"
+          ls -lh "$XNUDEPS/build/ath11k/out/ath11k.o"
+          wc -l "$XNUDEPS/build/ath11k/out/stubs.txt"
+
       - name: Build XNU kernel (TOOLCHAIN=apple, native ld64, plain arm64)
         env:
           TOOLCHAIN: apple
@@ -42,6 +67,10 @@ jobs:
             KOBJ="$(cd .. && pwd)/xnu-12377-hakios/BUILD/obj/mach.development.bcm2837"
           fi
           test -f "$KOBJ"
+          strings "$KOBJ" | grep -q 'wcn6855 hw2.0' || {
+            echo "ERROR: ath11k.o (wcn6855 hw2.0) was not linked into mach.development.bcm2837" >&2
+            exit 1
+          }
           mkdir -p out-macos
           cp "$KOBJ" out-macos/mach.development.bcm2837
           ls -lh out-macos/mach.development.bcm2837

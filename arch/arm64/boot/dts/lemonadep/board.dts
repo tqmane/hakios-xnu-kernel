@@ -142,6 +142,15 @@
 		nvm = "hpnv10.bin";
 	};
 
+	// QCA6490 / WCN6855 Wi-Fi over PCIe0 (MHI/QRTR + ath11k).
+	// Gated on wifi_pcie=N boot-arg; board_data is loaded from fw/bdwlan.bin.
+	wifi {
+		radio-model = <1>;
+		early-pool-mb = <80>;
+		board-data = "bdwlan.bin";
+		regdb = "regdb.bin";
+	};
+
 	boot {
 		fastboot-product = "lahaina";
 		cpus = <8>;

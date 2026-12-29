@@ -3151,9 +3151,16 @@ step_exchange(void)
  */
 #define RADIO_REGISTERS         0x61e00000u
 
+extern bool hakios_pcie_qca6490_radio_window(uint64_t *physical, uint64_t *size);
+extern bool hakios_pcie_qca6490_radio_map(uint64_t physical, uint64_t size, unsigned long long *address);
+extern bool hakios_pcie_qca6490_is_up(void);
+
 bool
 hakios_wifi_radio_window(uint64_t *physical, uint64_t *size)
 {
+	if (hakios_board()->wifi.radio_model == 1u) {
+		return hakios_pcie_qca6490_radio_window(physical, size);
+	}
 	if (!hakios_board_has(HAKIOS_HAS_WIFI_WCN6750)) {
 		return false;
 	}
@@ -3711,6 +3718,9 @@ radio_map(uint64_t physical, uint64_t size, uint64_t attributes, unsigned long l
 bool
 hakios_wifi_radio_map(uint64_t physical, uint64_t size, unsigned long long *address)
 {
+	if (hakios_board()->wifi.radio_model == 1u) {
+		return hakios_pcie_qca6490_radio_map(physical, size, address);
+	}
 	return radio_map(physical, size, RADIO_PTE, address);
 }
 
@@ -3764,6 +3774,9 @@ radio_space_try(void)
 bool
 hakios_wifi_dsp_is_up(void)
 {
+	if (hakios_board()->wifi.radio_model == 1u) {
+		return hakios_pcie_qca6490_is_up();
+	}
 	printf("wifi: %u: the driver asks for the firmware's processor: it %s\n", step, dsp_started && glink.open ? "has been up "
 	    "since step 11, with the link of step 13" : "IS NOT UP");
 	return dsp_started && glink.open;
@@ -3778,12 +3791,16 @@ hakios_wifi_dsp_is_up(void)
 const uint8_t *
 hakios_wifi_driver_file(const char *name, uint64_t *size)
 {
-	const char *const files[][2] = { { "board.bin", hakios_board()->wifi.board_data }, { "regdb.bin", hakios_board()->wifi.regdb } };
+	const char *const files[][2] = {
+		{ "board.bin", hakios_board()->wifi.board_data },
+		{ "regdb.bin", hakios_board()->wifi.regdb },
+		{ "m3.bin", "m3.bin" },
+	};
 	const char *last = strrchr(name, '/');
 
 	last = last == NULL ? name : last + 1;
 	for (unsigned i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
-		if (strcmp(last, files[i][0]) == 0) {
+		if (files[i][1] != NULL && strcmp(last, files[i][0]) == 0) {
 			return image_file(files[i][1], size);
 		}
 	}

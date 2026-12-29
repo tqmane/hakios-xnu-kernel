@@ -856,14 +856,17 @@ iounmap(void *address)
  * or the other way round. The first part of it is handed out for good, a stretch at a time
  * (rings); the rest is slots of one size, taken and given back (buffers).
  */
-#define POOL_SIZE	(44u << 20)
-#define POOL_RINGS	(12u << 20)		/* (the data path's rings and link descriptors come to about 6 MB) */
+#define POOL_SIZE_AHB	(44u << 20)
+#define POOL_RINGS_AHB	(12u << 20)		/* (the data path's rings and link descriptors come to about 6 MB) */
+#define POOL_SIZE_PCI	(80u << 20)
+#define POOL_RINGS_PCI	(48u << 20)		/* (PCIe QCA6490/WCN6855: larger FW/M3/ring memory, same 32 MiB SKB pool) */
 #define POOL_SLOT	4096u
-#define POOL_SLOTS	((POOL_SIZE - POOL_RINGS) / POOL_SLOT)
+#define POOL_SLOTS	((POOL_SIZE_AHB - POOL_RINGS_AHB) / POOL_SLOT)
 
 static struct {
 	uint8_t *memory;
 	unsigned long long address;		/* the radio's, of the first byte */
+	size_t size, rings;
 	uint32_t rings_used;
 	uint32_t free_slots[POOL_SLOTS], free_count;
 } pool;
@@ -874,7 +877,14 @@ lx_pool_init(void)
 	if (pool.memory != NULL) {
 		return (0);
 	}
-	pool.memory = lx_os_radio_memory(POOL_SIZE, &pool.address);
+	if (lx_os_radio_model() == 1) {
+		pool.rings = POOL_RINGS_PCI;
+		pool.size = POOL_SIZE_PCI;
+	} else {
+		pool.rings = POOL_RINGS_AHB;
+		pool.size = POOL_SIZE_AHB;
+	}
+	pool.memory = lx_os_radio_memory(pool.size, &pool.address);
 	if (pool.memory == NULL) {
 		return (ENOMEM);
 	}
@@ -882,14 +892,15 @@ lx_pool_init(void)
 		pool.free_slots[i] = POOL_SLOTS - 1 - i;
 	}
 	pool.free_count = POOL_SLOTS;
-	printf("lx: %u MB for the radio to read and write; it knows them from %#llx on\n", POOL_SIZE >> 20, pool.address);
+	printf("lx: %zu MB for the radio to read and write (%zu MB rings); it knows them from %#llx on\n",
+	    pool.size >> 20, pool.rings >> 20, pool.address);
 	return (0);
 }
 
 static bool
 in_pool(const void *memory, size_t size)
 {
-	return ((const uint8_t *)memory >= pool.memory && (const uint8_t *)memory + size <= pool.memory + POOL_SIZE);
+	return ((const uint8_t *)memory >= pool.memory && (const uint8_t *)memory + size <= pool.memory + pool.size);
 }
 
 void *
@@ -898,7 +909,7 @@ linux_dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle
 	uint32_t at;
 
 	/* (a size that rounding up would carry past the largest there is, back to a few bytes: none, as Linux's) */
-	if (size > POOL_RINGS) {
+	if (size > pool.rings) {
 		printf("lx: no room for %zu more bytes of rings\n", size);
 		return (NULL);
 	}
@@ -909,7 +920,7 @@ linux_dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle
 	 * memory's chunks, may need it -- and a smaller one on 64 bytes)
 	 */
 	at = size >= 4096 ? roundup2(pool.rings_used, 4096) : pool.rings_used;
-	if (pool.memory == NULL || at + size > POOL_RINGS) {
+	if (pool.memory == NULL || at + size > pool.rings) {
 		lx_os_unlock();
 		printf("lx: no room for %zu more bytes of rings\n", size);
 		return (NULL);
@@ -958,7 +969,7 @@ pmap_kextract(vm_offset_t va)
 dma_addr_t
 lkpi_dma_map_phys(struct device *dev, vm_paddr_t address, size_t length, enum dma_data_direction direction, unsigned long attributes)
 {
-	if (address < pool.address || address + length > pool.address + POOL_SIZE) {
+	if (address < pool.address || address + length > pool.address + pool.size) {
 		printf("lx: memory is given to the radio that it cannot reach (%zu bytes)\n", length);
 		return (DMA_MAPPING_ERROR);
 	}
@@ -1008,7 +1019,7 @@ linuxkpi_dev_alloc_skb(size_t size, gfp_t gfp)
 	skb->prev = skb->next = skb;
 	skb->shinfo = (struct skb_shared_info *)((uint8_t *)skb + roundup2(sizeof(struct sk_buff), 64));
 	skb->truesize = size + NET_SKB_PAD;
-	skb->head = skb->data = pool.memory + POOL_RINGS + (size_t)slot * POOL_SLOT;
+	skb->head = skb->data = pool.memory + pool.rings + (size_t)slot * POOL_SLOT;
 	skb_reset_tail_pointer(skb);
 	skb->end = skb->head + size + NET_SKB_PAD;
 	skb_reserve(skb, NET_SKB_PAD);
@@ -1021,9 +1032,9 @@ linuxkpi_kfree_skb(struct sk_buff *skb)
 	if (skb == NULL) {
 		return;
 	}
-	if (in_pool(skb->head, 1) && skb->head >= pool.memory + POOL_RINGS) {
+	if (in_pool(skb->head, 1) && skb->head >= pool.memory + pool.rings) {
 		lx_os_lock();
-		pool.free_slots[pool.free_count++] = (uint32_t)((skb->head - (pool.memory + POOL_RINGS)) / POOL_SLOT);
+		pool.free_slots[pool.free_count++] = (uint32_t)((skb->head - (pool.memory + pool.rings)) / POOL_SLOT);
 		lx_os_unlock();
 	}
 	lkpi_kfree(skb->m);
@@ -1328,8 +1339,8 @@ linux_dmi_first_match(const struct dmi_system_id *list)
 void
 lx_memory_say(void)
 {
-	lx_tell("lx: memory: %ld pieces of the kernel's out, %ld KB; of the radio's %u MB: %u KB of rings, %u of %u buffers out\n",
-	    allocations, allocated >> 10, POOL_SIZE >> 20, pool.rings_used >> 10, POOL_SLOTS - pool.free_count, POOL_SLOTS);
+	lx_tell("lx: memory: %ld pieces of the kernel's out, %ld KB; of the radio's %zu MB: %u KB of rings, %u of %u buffers out\n",
+	    allocations, allocated >> 10, pool.size >> 20, pool.rings_used >> 10, POOL_SLOTS - pool.free_count, POOL_SLOTS);
 }
 
 int

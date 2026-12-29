@@ -46,6 +46,9 @@
 
 static struct {
 	unsigned how;				/* wifi_lx */
+	bool is_pci;				/* radio_model == 1 (QCA6490 / WCN6855 over PCIe BAR0) */
+	u32 pci_window;				/* cached PCIE_REMAP_1SPACE_REG window */
+	struct mutex pci_win_lock;
 	bool mission;				/* the firmware has been asked for mission mode, and for no other since */
 	bool closed;				/* the driver has stopped the bus: the registers are not touched again */
 	unsigned reads, writes, said, refused;
@@ -179,11 +182,37 @@ window(struct ath11k_base *ab, u32 offset)
  * before it first touches them; once it has stopped the bus, on its way to asking for the mode
  * "off", nothing is let through any more.
  */
+#define PCIE_REMAP_1SPACE_REG	0x310cu
+#define PCIE_WINDOW_ENABLE_BIT	0x40000000u	/* BIT 30 per cnss2/reg.h */
+#define PCIE_WINDOW_SHIFT	19u
+#define PCIE_WINDOW_MASK	0x3fu
+#define PCIE_WINDOW_START	0x80000u
+#define PCIE_WINDOW_RANGE_MASK	0x7ffffu
+
+static u32
+pci_bar_offset(struct ath11k_base *ab, u32 offset)
+{
+	u32 win, val;
+
+	if (offset < PCIE_WINDOW_START) {
+		return (offset);
+	}
+	win = (offset >> PCIE_WINDOW_SHIFT) & PCIE_WINDOW_MASK;
+	if (win != bus.pci_window) {
+		val = PCIE_WINDOW_ENABLE_BIT | win;
+		iowrite32(val, (u8 *)ab->mem + PCIE_REMAP_1SPACE_REG);
+		(void)ioread32((u8 *)ab->mem + PCIE_REMAP_1SPACE_REG);
+		bus.pci_window = win;
+	}
+	return (PCIE_WINDOW_START + (offset & PCIE_WINDOW_RANGE_MASK));
+}
+
 static bool
 refused(struct ath11k_base *ab, u32 offset)
 {
-	bool known = offset < ATH11K_PCI_WINDOW_START || (offset ^ HAL_SEQ_WCSS_UMAC_OFFSET) < ATH11K_PCI_WINDOW_RANGE_MASK ||
-	    (offset ^ HAL_SEQ_WCSS_UMAC_CE0_SRC_REG(ab)) < ATH11K_PCI_WINDOW_RANGE_MASK;
+	bool known = bus.is_pci ? (offset < 0x04000000u) :
+	    (offset < ATH11K_PCI_WINDOW_START || (offset ^ HAL_SEQ_WCSS_UMAC_OFFSET) < ATH11K_PCI_WINDOW_RANGE_MASK ||
+	    (offset ^ HAL_SEQ_WCSS_UMAC_CE0_SRC_REG(ab)) < ATH11K_PCI_WINDOW_RANGE_MASK);
 
 	if (known && bus.mission && !bus.closed) {
 		return (false);
@@ -251,7 +280,13 @@ bus_read32(struct ath11k_base *ab, u32 offset)
 	}
 	bus.reads++;
 	if (bus.how >= 2 && ab->mem != NULL) {
-		value = ioread32((u8 *)ab->mem + window(ab, offset));
+		if (bus.is_pci) {
+			mutex_lock(&bus.pci_win_lock);
+			value = ioread32((u8 *)ab->mem + pci_bar_offset(ab, offset));
+			mutex_unlock(&bus.pci_win_lock);
+		} else {
+			value = ioread32((u8 *)ab->mem + window(ab, offset));
+		}
 	}
 	if (bus.said < SAID_FIRST) {
 		say_repeats();
@@ -272,11 +307,17 @@ bus_write32(struct ath11k_base *ab, u32 offset, u32 value)
 	if (said_write(offset, value)) {
 		bus.said++;
 		printf("lx: %s the chip's %#x (at +%#x of its block): %#x\n", bus.how >= 2 ? "about to write" : "NOT WRITTEN (wifi_lx=1):",
-		    offset, window(ab, offset), value);
+		    offset, bus.is_pci ? offset : window(ab, offset), value);
 	}
 	if (bus.how >= 2 && ab->mem != NULL) {
 		__asm __volatile("dsb sy");	/* (what was written to a ring is in memory before the radio is told of it) */
-		iowrite32(value, (u8 *)ab->mem + window(ab, offset));
+		if (bus.is_pci) {
+			mutex_lock(&bus.pci_win_lock);
+			iowrite32(value, (u8 *)ab->mem + pci_bar_offset(ab, offset));
+			mutex_unlock(&bus.pci_win_lock);
+		} else {
+			iowrite32(value, (u8 *)ab->mem + window(ab, offset));
+		}
 	}
 }
 
@@ -801,14 +842,21 @@ bring_up(void)
 	device.of_node = &node;
 	device.kobj.name = "wifi";
 
-	/* ahb.c: ath11k_ahb_probe(), for this chip */
-	ab = ath11k_core_alloc(&device, 0, ATH11K_BUS_AHB);
+	bus.is_pci = (lx_os_radio_model() == 1u);
+	if (bus.is_pci) {
+		mutex_init(&bus.pci_win_lock);
+		bus.pci_window = ~0u;
+		ab = ath11k_core_alloc(&device, 0, ATH11K_BUS_PCI);
+	} else {
+		/* ahb.c: ath11k_ahb_probe(), for this chip */
+		ab = ath11k_core_alloc(&device, 0, ATH11K_BUS_AHB);
+	}
 	if (ab == NULL) {
 		return (ENOMEM);
 	}
 	ab->hif.ops = &bus_ops;
 	bus.irq = false;
-	if (lx_os_option("wifi_irq")) {
+	if (!bus.is_pci && lx_os_option("wifi_irq")) {
 		unsigned long long address;
 		unsigned data;
 
@@ -826,7 +874,17 @@ bring_up(void)
 			lx_tell("lx: wifi_irq: the radio cannot be shown where to raise an interrupt: the rings are looked at, as before\n");
 		}
 	}
-	ab->hw_rev = ATH11K_HW_WCN6750_HW10;
+	if (bus.is_pci) {
+		ab->hw_rev = ATH11K_HW_WCN6855_HW20;
+		ab->mem = lx_os_map_registers(0x60400000ull, 0x200000u);
+		ab->mem_len = 0x200000u;
+		if (ab->mem == NULL) {
+			lx_tell("lx: failed to map PCIe BAR0 (0x60400000, 2 MiB)\n");
+			return (ENXIO);
+		}
+	} else {
+		ab->hw_rev = ATH11K_HW_WCN6750_HW10;
+	}
 	ab->fw_mode = ATH11K_FIRMWARE_MODE_NORMAL;
 	if ((ret = ath11k_core_pre_init(ab)) != 0 || (ret = ath11k_hal_srng_init(ab)) != 0 || (ret = ath11k_ce_alloc_pipes(ab)) != 0) {
 		lx_tell("lx: the driver does not get as far as its exchange with the firmware: %d\n", ret);
