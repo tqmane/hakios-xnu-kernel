@@ -21,6 +21,7 @@
 #include <IOSurface/IOSurfaceRef.h>
 #endif
 
+#include "arcturus-engine/a6xx.hpp"
 #include "arcturus-engine/command.hpp"
 #include "arcturus-engine/compiler.hpp"
 #include "arcturus-engine/metallib.hpp"
@@ -642,8 +643,8 @@ int main(int argc, char** argv) {
     gpu.param(kParamChipId, &chip);
     gpu.param(kParamMaxFreq, &freq);
     // (the chip id with the speed bin above it; FAULTS is how many times the kernel has reset a hung GPU in this run)
-    std::printf("probe: GPU %llu, chip id 0x%llx, %llu MHz, FAULTS %llu%s\n", (unsigned long long)id, (unsigned long long)chip,
-                (unsigned long long)(freq / 1000000), (unsigned long long)gpu.faults(),
+    std::printf("probe: GPU %llu, chip id 0x%llx (%s), %llu MHz, FAULTS %llu%s\n", (unsigned long long)id, (unsigned long long)chip,
+                a6xx::kChipName, (unsigned long long)(freq / 1000000), (unsigned long long)gpu.faults(),
                 recover ? "; the GPU will be hung on purpose at the end (--recover)" : "");
     {
         // what this processor's writes and reads of a GPU buffer cost against its own memory: a draw writes some 3 KB

@@ -27,3 +27,10 @@ pac_strip "$OBJ/ArcturusEngine"
 "$LDID" -S "$OBJ/ArcturusEngine"
 if [ "$(uname -s)" = Darwin ]; then SIZE=$(stat -f %z "$OBJ/ArcturusEngine"); else SIZE=$(stat -c %s "$OBJ/ArcturusEngine"); fi
 echo "  ArcturusEngine: $(file -b "$OBJ/ArcturusEngine" | cut -c1-60), $SIZE bytes"
+if [ -f "$M/out/ios/arcturus-engine-probe" ]; then
+	cp "$M/out/ios/arcturus-engine-probe" "$OBJ/arcturus-engine-probe"
+	pac_strip "$OBJ/arcturus-engine-probe"
+	"$LDID" -S "$OBJ/arcturus-engine-probe"
+	if [ "$(uname -s)" = Darwin ]; then PSIZE=$(stat -f %z "$OBJ/arcturus-engine-probe"); else PSIZE=$(stat -c %s "$OBJ/arcturus-engine-probe"); fi
+	echo "  arcturus-engine-probe: $(file -b "$OBJ/arcturus-engine-probe" | cut -c1-60), $PSIZE bytes"
+fi

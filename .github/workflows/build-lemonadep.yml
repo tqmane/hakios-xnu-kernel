@@ -126,6 +126,13 @@ jobs:
           }
           "$LDID" -S "$OBJ/ArcturusEngine"
           cp "$OBJ/ArcturusEngine" out-macos/obj/
+          test -f "$OBJ/arcturus-engine-probe"
+          strings "$OBJ/arcturus-engine-probe" | grep -q "adreno-660-0x06060001" || {
+            echo "ERROR: arcturus-engine-probe was not built with ARCTURUS_CHIP_A660" >&2
+            exit 1
+          }
+          "$LDID" -S "$OBJ/arcturus-engine-probe"
+          cp "$OBJ/arcturus-engine-probe" out-macos/obj/
 
       - name: Pack macOS artifact
         run: tar -C out-macos -czf lemonadep-macos.tar.gz .

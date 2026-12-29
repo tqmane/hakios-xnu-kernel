@@ -469,6 +469,15 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         reg(stream, REG_A6XX_SP_MODE_CONTROL, A6XX_SP_MODE_CONTROL_CONSTANT_DEMOTION_ENABLE | A6XX_SP_MODE_CONTROL_ISAMMODE(ISAMMODE_GL));
         reg(stream, REG_A6XX_SP_PERFCTR_ENABLE, A6XX_SP_PERFCTR_ENABLE_CS);
         reg(stream, REG_A6XX_SP_FLOAT_CNTL, 0);
+#ifdef ARCTURUS_CHIP_A660
+        reg(stream, REG_A6XX_SP_DBG_ECO_CNTL, kMagicSpDbgEcoCntl);
+        reg(stream, REG_A6XX_TPL1_DBG_ECO_CNTL, kMagicTpl1DbgEcoCntl);
+        reg(stream, REG_A6XX_SP_CHICKEN_BITS, kMagicSpChickenBits);
+        reg(stream, REG_A6XX_UCHE_UNKNOWN_0E12, kMagicUcheUnknown0E12);
+        reg(stream, REG_A6XX_UCHE_CLIENT_PF, kMagicUcheClientPf);
+        reg(stream, REG_A6XX_PC_POWER_CNTL, kMagicPcPowerCntl);
+        reg(stream, REG_A6XX_VFD_POWER_CNTL, kMagicPcPowerCntl);
+#endif
     }
     if (o.tpState) {
         // the TP's own copy of ISAMMODE (isaml's coordinate convention depends on it, and SP_MODE_CONTROL's copy above is

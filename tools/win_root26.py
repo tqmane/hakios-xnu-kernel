@@ -226,7 +226,7 @@ def main() -> int:
         (tree / sub).mkdir(parents=True, exist_ok=True)
 
     shutil.copy2(obj / 'init', tree / 'sbin' / 'init')
-    for name in STATIC_BINS + DYN_BINS:
+    for name in STATIC_BINS + DYN_BINS + ['arcturus-engine-probe']:
         copy_if_exists(obj / name, tree / 'bin' / name)
     for dylib in sorted(obj.glob('*.dylib')):
         shutil.copy2(dylib, tree / 'lib' / dylib.name)

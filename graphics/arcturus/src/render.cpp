@@ -1236,6 +1236,8 @@ void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, cons
         reg64(stream, REG_A6XX_SP_TP_BORDER_COLOR_BASE_ADDR, table + kTableBorderColorAt);
         reg64(stream, REG_A6XX_SP_PS_TP_BORDER_COLOR_BASE_ADDR, table + kTableBorderColorAt);
         for (const RegWrite& w : kStaticStateTail) reg(stream, w.reg, w.value);
+        reg(stream, REG_A6XX_PC_POWER_CNTL, kMagicPcPowerCntl);
+        reg(stream, REG_A6XX_VFD_POWER_CNTL, kMagicPcPowerCntl);
     } else if (o.batchStart && o.batchQuick) {
         event(stream, PC_CCU_INVALIDATE_COLOR);
         event(stream, PC_CCU_INVALIDATE_DEPTH);
@@ -1288,6 +1290,8 @@ void seedBatchStaticRegs(CommandBuffer::RegShadow& regs, const Options& o) {
         for (const RegWrite& w : kStaticStateAfterDrawState) regs.hold(w.reg, w.value);
         for (uint32_t i = 0; i < kVfdFetchCount; i++) regs.hold(vfdFetchSize(i), 0);
         for (const RegWrite& w : kStaticStateTail) regs.hold(w.reg, w.value);
+        regs.hold(REG_A6XX_PC_POWER_CNTL, kMagicPcPowerCntl);
+        regs.hold(REG_A6XX_VFD_POWER_CNTL, kMagicPcPowerCntl);
     }
     if (!o.ccuCntl) {
         regs.hold(REG_A6XX_RB_CCU_CNTL, rbCcuCntlSysmem() | (o.ccuConcurrentResolve ? A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE : 0u));
@@ -2785,6 +2789,8 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
             stream.packet(CP_REG_TO_MEM, w, 3);
         }
     }
+    reg(stream, REG_A6XX_PC_POWER_CNTL, kMagicPcPowerCntl);
+    reg(stream, REG_A6XX_VFD_POWER_CNTL, kMagicPcPowerCntl);
     for (uint32_t ry = 0; ry < plan.rows; ry++) {
         for (uint32_t rx = 0; rx < plan.cols; rx++) {
             const bool reverse = o.gmemBinningStage == 8;   // (the bisect's: the tiles last to first)

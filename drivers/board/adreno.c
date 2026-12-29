@@ -2994,7 +2994,7 @@ step_frame(void)
 	}
 	ring_command(CP_SET_MARKER, 1);
 	ring(12);                               /* "2D blits follow" */
-	ring_register(RB_CCU_CNTL, 0x10000004); /* Mesa's for this GPU when it draws straight into memory */
+	ring_register(RB_CCU_CNTL, gpu_profile && gpu_profile->highest_bank_bit >= 16 ? 0x18000000u : 0x10000004u); /* Mesa's for this GPU when it draws straight into memory */
 	ring_fill(0, 800, 255, 128, 0);         /* orange */
 	ring_fill(800, 1600, 255, 255, 255);
 	ring_fill(1600, TARGET_HEIGHT, 0, 128, 255);
