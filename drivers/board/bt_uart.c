@@ -312,7 +312,7 @@ power_on(void)
 	enable_changed = true;
 	if (W->enable_gpio >= 0) {
 		hakios_say("bt-uart: BT_EN (gpio%d) low for 50 ms\n", W->enable_gpio);
-		gpio_configure((unsigned)W->enable_gpio, 0, PULL_NONE, 2, true);
+		gpio_configure((unsigned)W->enable_gpio, 0, PULL_DOWN, 2, true);
 		gpio_set((unsigned)W->enable_gpio, false);
 		sleep_ms(50);
 		gpio_set((unsigned)W->enable_gpio, true);
@@ -330,7 +330,7 @@ power_on(void)
 		hakios_say("bt-uart: BT_EN high\n");
 	}
 	pins_changed = true;
-	gpio_configure(W->sw_ctrl, 0, PULL_NONE, 2, false);
+	gpio_configure(W->sw_ctrl, 0, W->enable_gpio >= 0 ? PULL_DOWN : PULL_NONE, 2, false);
 	for (unsigned i = 0; i < 200 && !gpio_get(W->sw_ctrl); i++) {
 		sleep_ms(1);
 	}
@@ -462,11 +462,11 @@ uart_init(unsigned sampling, bool flow)
 	wr(SE(0x2a4), 0);
 	wr(SE(0x2a8), 0);
 	wr(SE(0x2ac), 0);
-	/* Linux packing: start bits 7,15,23,31; direction=0, length=7, stop on entry 3. */
-	wr(SE(0x260), 0x0007b8ee);
-	wr(SE(0x264), 0x000fbeee);
-	wr(SE(0x284), 0x0007b8ee);
-	wr(SE(0x288), 0x000fbeee);
+	/* geni_se_config_packing(8 bits, 4 a word, least significant first: start bits 0,8,16,24; dir=0, len=7, stop on 3). */
+	wr(SE(0x260), 0x0004380e);
+	wr(SE(0x264), 0x000c3e0e);
+	wr(SE(0x284), 0x0004380e);
+	wr(SE(0x288), 0x000c3e0e);
 	wr(SE(0x254), 0);
 	wr(SE(0x7c), clock_select);
 	wr(SE(0x48), (div << 4) | 1);
@@ -650,8 +650,11 @@ uart_loopback(void)
 	}
 	wr(SE(0x22c), 0);
 	/* (said, and nothing more: the controller may answer whatever the engine's own loop gave back) */
-	hakios_say("bt-uart: loopback: %u of %u bytes back%s\n", got, (unsigned)sizeof(probe),
-	    got == sizeof(probe) && !memcmp(back, probe, sizeof(probe)) ? ", the same" : "");
+	hakios_say("bt-uart: loopback: %u of %u bytes back%s (%02x %02x %02x %02x %02x)\n",
+	    got, (unsigned)sizeof(probe),
+	    got == sizeof(probe) && !memcmp(back, probe, sizeof(probe)) ? ", the same" : "",
+	    got > 0 ? back[0] : 0, got > 1 ? back[1] : 0, got > 2 ? back[2] : 0,
+	    got > 3 ? back[3] : 0, got > 4 ? back[4] : 0);
 	uart_stop_rx();
 	wr(SE(0x630), START);
 }
@@ -723,7 +726,7 @@ static bool
 wait_event(bool version)
 {
 	uint8_t event[258];
-	uint64_t deadline = now_us() + 500000;
+	uint64_t deadline = now_us() + (version ? 1000000ull : 500000ull);
 	static const uint8_t reset[] = { 4, 0x0e, 4, 1, 3, 0x0c, 0 };
 
 	/* A peer flooding unrelated events cannot extend the deadline or the event budget. */
@@ -740,7 +743,8 @@ wait_event(bool version)
 			return true;
 		}
 	}
-	hakios_say("bt-uart: %s response timed out (500 ms/event budget)\n", version ? "getver" : "reset");
+	hakios_say("bt-uart: %s response timed out (%u ms/event budget)\n", version ? "getver" : "reset",
+	    version ? 1000u : 500u);
 	return false;
 }
 
@@ -1008,6 +1012,7 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 	{
 		static const struct { unsigned sampling; bool flow; } ways[] = { { 16, true }, { 16, false }, { 32, true }, { 32, false } };
 		bool answered = false;
+		bool got_version = false;
 
 		hakios_say("bt-uart: QUP HW version %#x\n", rd(wrapper + 4));
 		for (unsigned w = 0; w < sizeof(ways) / sizeof(ways[0]) && !answered; w++) {
@@ -1019,17 +1024,30 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 			}
 			uart_state("after setup");
 			uart_loopback();
-			hakios_say("bt-uart: sending HCI_Reset\n");
-			answered = transmit(reset, sizeof(reset)) && wait_event(false);
+			if (W->enable_gpio >= 0) {
+				hakios_say("bt-uart: sending Qualcomm EDL_PATCH_GETVER\n");
+				answered = transmit(getver, sizeof(getver)) && wait_event(true);
+				if (answered) {
+					got_version = true;
+				} else {
+					hakios_say("bt-uart: sending HCI_Reset\n");
+					answered = transmit(reset, sizeof(reset)) && wait_event(false);
+				}
+			} else {
+				hakios_say("bt-uart: sending HCI_Reset\n");
+				answered = transmit(reset, sizeof(reset)) && wait_event(false);
+			}
 			uart_state(answered ? "answered" : "no answer");
 		}
 		if (!answered) {
 			goto failed;
 		}
-	}
-	hakios_say("bt-uart: sending Qualcomm EDL_PATCH_GETVER\n");
-	if (!transmit(getver, sizeof(getver)) || !wait_event(true)) {
-		goto failed;
+		if (!got_version) {
+			hakios_say("bt-uart: sending Qualcomm EDL_PATCH_GETVER\n");
+			if (!transmit(getver, sizeof(getver)) || !wait_event(true)) {
+				goto failed;
+			}
+		}
 	}
 	if (mode == 2 && W->rampatch != NULL && fw) {
 		if (!firmware()) {

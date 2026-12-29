@@ -10,7 +10,7 @@
 
 	features = "buttons-pmic", "touch-synaptics-tcm", "gpu-a660",
 	           "cpufreq-epss", "ddr-rpmh", "display-scan",
-	           "battery-uefi", "bluetooth-wcn-uart";
+	           "adsp", "bluetooth-wcn-uart";
 
 	// Panel: qcom,mdss_dsi_samsung_amb670yf01_dsc_cmd (1440x3216 DSC command mode).
 	// DCS 0x51 is 2-byte MSB-first (e.g. `51 07 ff` = normal max 2047) per live FDT.
@@ -85,7 +85,13 @@
 	// (~9.69 GiB) inside the 12 GiB DRAM map.
 	loader {
 		fb-base = <0xe4d00000>;          // live FDT splash_region / Mu-Silicium Display Reserved
-		uefi-charger;
+	};
+
+	// Audio DSP (pil_adsp_region@86100000, size 0x02100000): PMIC GLINK battery + APR audio.
+	adsp {
+		firmware = "fw";
+		memory = <0x86100000>;
+		memory-size = <0x02100000>;
 	};
 
 	// QCA6490 / WCN6855 Bluetooth on QUPv3 SE18 (qupv3_wrap2_s4, 0x890000), TLMM BT_EN GPIO 65.
@@ -101,13 +107,13 @@
 		uart-function = <1>;
 		enable-gpio = <65>;
 		sw-ctrl = <153>;
-		supplies = "smpb11", "smpc1", "smpb12", "ldoe7";
-		supply-mv = <950 1880 1350 2800>;
+		supplies = "smpb10", "smpb11", "smpc1", "smpb12", "ldoe7";
+		supply-mv = <1800 950 1880 1350 2800>;
 	};
 
 	boot {
 		fastboot-product = "lahaina";
 		cpus = <8>;
-		bootargs = "launchd_unsecure_cache=1", "debug=0x8", "console_screen=1";
+		bootargs = "launchd_unsecure_cache=1", "debug=0x8", "console_screen=1", "metal_not=iconservicesagent";
 	};
 };
