@@ -552,6 +552,67 @@ plain_vibrancy(void)
 	say("hakios: SpringBoard: no GPU draws, vibrant views are plain (the lock screen's clock is white)\n");
 }
 
+/*
+ * On iOS 27 with Metal vibrancy active, the initial lock screen clock surface is
+ * sometimes not created until the first minute rollover (:58-:59). Nudge the
+ * date/time controller (or post UIApplicationSignificantTimeChangeNotification)
+ * while the screen is still locked so the clock renders without waiting.
+ */
+static void
+clock_nudge(const char *reason)
+{
+	Class lsm_cls = objc_getClass("SBLockScreenManager");
+	SEL shared_sel = sel_registerName("sharedInstance");
+	SEL locked_sel = sel_registerName("isUILocked");
+
+	if (lsm_cls != Nil && class_getClassMethod(lsm_cls, shared_sel) != NULL) {
+		id lsm = ((id (*)(Class, SEL))objc_msgSend)(lsm_cls, shared_sel);
+
+		if (lsm != nil && class_getInstanceMethod(object_getClass(lsm), locked_sel) != NULL &&
+		    !((BOOL (*)(id, SEL))objc_msgSend)(lsm, locked_sel)) {
+			say("hakios: SpringBoard: clock nudge (%s): screen unlocked, skipped\n", reason);
+			return;
+		}
+	}
+
+	Class dtc_cls = objc_getClass("SBFDateTimeController");
+	SEL set_override_sel = sel_registerName("setOverrideDate:");
+	if (dtc_cls != Nil && class_getClassMethod(dtc_cls, shared_sel) != NULL) {
+		id dtc = ((id (*)(Class, SEL))objc_msgSend)(dtc_cls, shared_sel);
+		Class nsdate_cls = objc_getClass("NSDate");
+		SEL date_since_sel = sel_registerName("dateWithTimeIntervalSinceNow:");
+
+		if (dtc != nil && nsdate_cls != Nil &&
+		    class_getInstanceMethod(object_getClass(dtc), set_override_sel) != NULL &&
+		    class_getClassMethod(nsdate_cls, date_since_sel) != NULL) {
+			id past = ((id (*)(Class, SEL, double))objc_msgSend)(nsdate_cls, date_since_sel, -60.0);
+
+			((void (*)(id, SEL, id))objc_msgSend)(dtc, set_override_sel, past);
+			say("hakios: SpringBoard: clock nudge (%s): override -60s set, clearing in 300ms\n", reason);
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300LL * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+				((void (*)(id, SEL, id))objc_msgSend)(dtc, set_override_sel, nil);
+				say("hakios: SpringBoard: clock nudge (%s): override cleared\n", reason);
+			});
+			return;
+		}
+	}
+
+	Class nc_cls = objc_getClass("NSNotificationCenter");
+	SEL default_sel = sel_registerName("defaultCenter");
+	if (nc_cls != Nil && class_getClassMethod(nc_cls, default_sel) != NULL) {
+		id center = ((id (*)(Class, SEL))objc_msgSend)(nc_cls, default_sel);
+		SEL post_sel = sel_registerName("postNotificationName:object:");
+
+		if (center != nil && class_getInstanceMethod(object_getClass(center), post_sel) != NULL) {
+			((void (*)(id, SEL, id, id))objc_msgSend)(center, post_sel,
+			    (id)CFSTR("UIApplicationSignificantTimeChangeNotification"), nil);
+			say("hakios: SpringBoard: clock nudge (%s): posted UIApplicationSignificantTimeChangeNotification\n", reason);
+			return;
+		}
+	}
+	say("hakios: SpringBoard: clock nudge (%s): no date controller or notification center\n", reason);
+}
+
 /* ---- the side button's long press ---------------------------------------------------------------- */
 
 /*
@@ -2084,6 +2145,25 @@ hakios_springboard_init(void)
 	notify_register_dispatch("com.hakios.open", &token, dispatch_get_main_queue(), ^(__unused int t) {
 		open_requested();
 	});
+	notify_register_dispatch("com.hakios.clocknudge", &token, dispatch_get_main_queue(), ^(__unused int t) {
+		clock_nudge("notify");
+	});
+	{
+		char args[1024] = "";
+		size_t size = sizeof(args) - 1;
+		bool nudge_off = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && boot_arg(args, "clock_nudge=0");
+
+		if (nudge_off) {
+			say("hakios: SpringBoard: clock nudge disabled (clock_nudge=0)\n");
+		} else {
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 75LL * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+				clock_nudge("75s");
+			});
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 122LL * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+				clock_nudge("122s");
+			});
+		}
+	}
 	/*
 	 * Belt-and-suspenders unlock. The user can always swipe up to open the home screen -- that
 	 * works fine when the touch driver is doing its job. But if touch is still probing, has
