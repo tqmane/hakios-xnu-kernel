@@ -653,6 +653,7 @@ struct gpu_kept {
 };
 #define GPU_KEPT                96
 #define GPU_KEPT_BYTES          (192ull << 20)
+#define GPU_KEPT_BYTES_OTHER    (32ull << 20)
 #define GPU_KEPT_SECONDS        60              /* a buffer not asked for again in so long is let go */
 #define GPU_KEEP_FROM           (16u << 10)     /* bytes: smaller ones are not worth it */
 static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again */
@@ -993,7 +994,7 @@ HakiosGPUUserClient::trimKept(uint64_t now, uint64_t age)
  * memory (hakios_gpu_trim_all).
  */
 #define GPU_TRIM_EVERY  5
-#define GPU_TRIM_LOW    15
+#define GPU_TRIM_LOW    25
 extern "C" uint32_t hakios_gpu_kept_seconds;    /* (board/adreno.c: sysctl kern.hakios.gpu_kept_seconds; 0: no trimming) */
 extern "C" unsigned int memorystatus_level;     /* (bsd/kern/kern_memorystatus.c: the memory available, per cent) */
 static thread_call_t gGPUTrimCall;
@@ -1011,6 +1012,12 @@ hakios_gpu_trim_all(void)
 	for (unsigned i = 0; i < GPU_CLIENTS; i++) {
 		if (gGPUClients[i] != NULL) {
 			freed += gGPUClients[i]->trimKept(now, 0);
+		}
+	}
+	for (uint32_t i = 0; i < GPU_SPARES; i++) {
+		if (gSpares[i].memory != NULL && !gSpares[i].making) {
+			freed += gSpares[i].size;
+			spareDrop(&gSpares[i]);
 		}
 	}
 	gGPUTrimmed += freed;
@@ -1095,6 +1102,27 @@ hakios_gpu_memory_report(char * out, size_t room)
 		}
 	}
 	return (int) (at < room ? at : room - 1);
+}
+
+extern "C" void
+hakios_gpu_log_memory(const char * why)
+{
+	char buf[2048];
+	int len;
+
+	blameSay("HakiosGPU: memory (%s): free_pages=%u wire_pages=%u memstat=%u%%\n",
+	    why != NULL ? why : "?", vm_page_free_count, vm_page_wire_count, memorystatus_level);
+	len = hakios_gpu_memory_report(buf, sizeof(buf));
+	for (int pos = 0; pos < len;) {
+		int nl = pos;
+		while (nl < len && buf[nl] != '\n') {
+			nl++;
+		}
+		if (nl > pos) {
+			blameSay("  %.*s\n", nl - pos, buf + pos);
+		}
+		pos = nl + 1;
+	}
 }
 
 /* With the lock held: the program whose buffer ADDRESS (the GPU's) is in, said, and whether there was one */
@@ -1519,8 +1547,10 @@ HakiosGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_
 		return false;                   /* (the kept ones were given back as the client closed: none is kept after) */
 	}
 	struct gpu_kept * place = NULL;
+	const uint64_t cap = strncmp(fName, "backboardd", 10) == 0 ? GPU_KEPT_BYTES : GPU_KEPT_BYTES_OTHER;
 
-	if (gGPUKeep == 0 || size < GPU_KEEP_FROM || size > GPU_KEPT_BYTES / 4 || memory == NULL ||
+	if (gGPUKeep == 0 || (memorystatus_level != 0 && memorystatus_level < GPU_TRIM_LOW) ||
+	    size < GPU_KEEP_FROM || size > cap / 4 || memory == NULL ||
 	    (kernel == NULL && OSDynamicCast(IOBufferMemoryDescriptor, memory) == NULL)) {
 		return false;
 	}
@@ -1535,8 +1565,11 @@ HakiosGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_
 				oldest = &fKept[i];
 			}
 		}
-		if (place != NULL && fKeptBytes + size <= GPU_KEPT_BYTES) {
+		if (place != NULL && fKeptBytes + size <= cap) {
 			break;
+		}
+		if (oldest == NULL) {
+			return false;
 		}
 		dropKept(oldest);
 	}

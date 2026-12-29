@@ -122,6 +122,7 @@ static OSArray *        gBridgedKeys;
 static MiniIOSurface *  gSurfaceTable[MINISURF_TABLE_SIZE];     /* index = surface number; [0] unused */
 static uint32_t         gSurfaceNext = 1;
 extern "C" uint64_t     hakios_gpu_trim_all(void);     /* (BoardGPU.cpp) */
+extern "C" void         hakios_gpu_log_memory(const char * why); /* (BoardGPU.cpp) */
 static uint32_t         gSurfaceCount;
 static uint64_t         gSurfaceBytes;
 static uint32_t         gSurfaceUnheld;         /* surfaces around client memory that could not be made (said a few times) */
@@ -366,6 +367,32 @@ surfaceMemoryBack(IOBufferMemoryDescriptor * memory)
 		}
 	}
 	memory->release();
+}
+
+static uint64_t
+surfaceMemoryTrim(void)
+{
+	IOBufferMemoryDescriptor * drop[SURFACE_KEPT];
+	uint64_t freed = 0;
+	unsigned count = 0;
+
+	if (gSurfaceKeptLock == NULL) {
+		return 0;
+	}
+	IOLockLock(gSurfaceKeptLock);
+	for (unsigned i = 0; i < SURFACE_KEPT; i++) {
+		if (gSurfaceKept[i].memory != NULL && !gSurfaceKept[i].busy) {
+			freed += gSurfaceKept[i].memory->getCapacity();
+			drop[count++] = gSurfaceKept[i].memory;
+			gSurfaceKept[i].memory = NULL;
+			gSurfaceKept[i].clear = false;
+		}
+	}
+	IOLockUnlock(gSurfaceKeptLock);
+	for (unsigned i = 0; i < count; i++) {
+		drop[i]->release();
+	}
+	return freed;
 }
 
 void
@@ -888,13 +915,20 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	if (s->memory == NULL) {
 		s->memory = surfaceMemory((vm_size_t) PAGE_SIZE + (wrapped ? 0 : alloc));
 	}
-	/* (none: the GPU's programs' kept buffers let go -- BoardGPU.cpp's trimming -- and once more) */
-	if (s->memory == NULL && hakios_gpu_trim_all() != 0) {
-		s->memory = surfaceMemory((vm_size_t) PAGE_SIZE + (wrapped ? 0 : alloc));
+	/* (none: the kept surface and GPU buffers let go -- BoardGPU.cpp's trimming -- and once more) */
+	if (s->memory == NULL) {
+		uint64_t freed = surfaceMemoryTrim() + hakios_gpu_trim_all();
+		if (freed != 0) {
+			s->memory = surfaceMemory((vm_size_t) PAGE_SIZE + (wrapped ? 0 : alloc));
+		}
 	}
 	if (s->memory == NULL) {
+		static uint32_t noMemLogged;
 		IOLog("MiniIOSurface: no memory for %u bytes (%u surfaces, %llu MB in use)\n", alloc, gSurfaceCount,
 		    gSurfaceBytes >> 20);
+		if (noMemLogged++ < 3) {
+			hakios_gpu_log_memory("MiniIOSurface no memory");
+		}
 		s->release();
 		*error = kIOReturnNoMemory;
 		return NULL;

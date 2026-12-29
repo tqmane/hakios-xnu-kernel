@@ -52,6 +52,8 @@ enum {
    MODULE_CODE_VSTOFFSET = 13,
    MODULE_CODE_SOURCE_FILENAME = 16,
    MODULE_CODE_HASH = 17,
+   MODULE_CODE_ASM_PROPERTY = 19,
+   MODULE_CODE_GUIDLIST = 20,
 };
 
 /* type records */
@@ -2181,6 +2183,8 @@ read_module_block(struct reader *r)
       case MODULE_CODE_VSTOFFSET:
       case MODULE_CODE_HASH:
       case MODULE_CODE_GCNAME:
+      case MODULE_CODE_ASM_PROPERTY:
+      case MODULE_CODE_GUIDLIST:
          break;
       default:
          return fail(r, "unsupported module record %u", e.id);
