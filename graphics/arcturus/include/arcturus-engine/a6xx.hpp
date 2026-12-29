@@ -1427,6 +1427,7 @@ inline constexpr uint32_t kSysmemPerCcuColorCacheSize = 0x10000;  // not-in-head
 inline constexpr uint32_t kGmemBytes = 1536 * 1024;               // not-in-headers: live FDT / Linux a6xx_gpu A660 gmem_size (1536 KB)
 inline constexpr uint32_t kGmemCcuColorCacheFraction = 4;         // not-in-headers: freedreno_devices.py a6xx_gen4 gmem_ccu_color_cache_fraction QUARTER
 inline constexpr uint32_t kTileAlignW = 96, kTileAlignH = 16;     // not-in-headers: freedreno_devices.py A660 tile_align_w/h
+inline constexpr uint32_t kGmemBaseAlign = 0xc000u;               // not-in-headers: 3 CCUs * 16 KiB (multiple of 0x3000 up to cpp=32; 0x174000 / 0xc000 = 31)
 #else
 inline constexpr uint32_t kMagicPcPowerCntl = 1;                  // not-in-headers: freedreno_devices.h __info14 .magic.PC_POWER_CNTL
 inline constexpr uint32_t kMagicTpl1DbgEcoCntl = 0x05008000;      // not-in-headers: freedreno_devices.h __info14 .magic.TPL1_DBG_ECO_CNTL (83918848)
@@ -1451,7 +1452,9 @@ inline constexpr uint32_t kSysmemPerCcuColorCacheSize = 0x10000;  // not-in-head
 inline constexpr uint32_t kGmemBytes = 512 * 1024;                // not-in-headers: freedreno_devices.py adreno_7c3 gmem_size (Linux a6xx_gpu adreno_7c3 SZ_512K)
 inline constexpr uint32_t kGmemCcuColorCacheFraction = 4;          // not-in-headers: freedreno_devices.py a6xx_gen4 gmem_ccu_color_cache_fraction QUARTER
 inline constexpr uint32_t kTileAlignW = 32, kTileAlignH = 16;      // not-in-headers: freedreno_devices.py a6xx_gen4 tile_align_w/h
+inline constexpr uint32_t kGmemBaseAlign = 0x4000u;               // not-in-headers: 2 CCUs * 8 KiB (16 KiB; 0x7c000 / 0x4000 = 31)
 #endif
+inline constexpr uint32_t alignDownGmem(uint32_t offset) { return offset / kGmemBaseAlign * kGmemBaseAlign; }
 inline constexpr uint32_t kGmemAlignW = 16, kGmemAlignH = 4;       // not-in-headers: freedreno_devices.py a6xx_gen4 gmem_align_w/h (the event blit's granule)
 inline constexpr uint32_t kTileMaxW = 1024, kTileMaxH = 1008;      // not-in-headers: freedreno_devices.py a6xx_gen4 tile_max_w/h
 // the border color table both TP base registers point at: Gallium's is FD6_MAX_BORDER_COLORS (256) entries of

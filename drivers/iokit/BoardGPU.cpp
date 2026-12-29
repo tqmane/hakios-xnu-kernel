@@ -353,10 +353,15 @@ gpuBlame(int pid, uint32_t fence)
 		absolutetime_to_nanoseconds(now - gGPUGuiltyAt, &ns);
 	}
 	if (pid == gGPUGuiltyPid && gGPUGuiltyAt != 0 && ns < (uint64_t)GPU_BLAME_S * NSEC_PER_SEC) {
-		if (pid > 1 && strncmp(name, "backboardd", 10) != 0) {
+		uint32_t blameKill = 1;
+		PE_parse_boot_argn("gpu_blame_kill", &blameKill, sizeof(blameKill));
+		if (blameKill && pid > 1 && strncmp(name, "backboardd", 10) != 0) {
 			blameSay("HakiosGPU: hang blame: %s[%d] hung GPU twice (fence %u, %llu s after first): killing\n",
 			    name, pid, fence, (unsigned long long)(ns / NSEC_PER_SEC));
 			proc_signal(pid, SIGKILL);
+		} else if (!blameKill && pid > 1 && strncmp(name, "backboardd", 10) != 0) {
+			blameSay("HakiosGPU: hang blame: %s[%d] hung GPU twice (fence %u): kill suppressed by gpu_blame_kill=0\n",
+			    name, pid, fence);
 		} else {
 			blameSay("HakiosGPU: hang blame: %s[%d] hung GPU twice (fence %u): protected system pid kept\n",
 			    name, pid, fence);

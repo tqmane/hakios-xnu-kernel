@@ -6167,9 +6167,9 @@ TEST(a_pass_of_two_attachments_in_gmem_loads_and_stores_those_drawn) {
 TEST(gmem_goes_to_the_attachments_the_tiles_touch) {
     render::GmemPlan p;
     // (gmemPlan's shares of CoreAnimation's main pass: BGRA8, RGBA16Float and the R32Float mask, 4 + 8 + 4 bytes)
-    const uint32_t top = a6xx::kGmemCcuColorOffset & ~0x3fffu;
+    const uint32_t top = a6xx::alignDownGmem(a6xx::kGmemCcuColorOffset);
     p.bpp[0] = 4, p.bpp[1] = 8, p.bpp[2] = 4;
-    p.base[0] = 0, p.base[1] = (top / 4) & ~0x3fffu, p.base[2] = (top / 4 * 3) & ~0x3fffu;
+    p.base[0] = 0, p.base[1] = a6xx::alignDownGmem(top / 4), p.base[2] = a6xx::alignDownGmem(top / 4 * 3);
     p.room[0] = p.base[1], p.room[1] = p.base[2] - p.base[1], p.room[2] = top - p.base[2];
     render::GmemPlan q = p;
     CHECK(!render::gmemShare(&q, 7));
