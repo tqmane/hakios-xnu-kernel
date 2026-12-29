@@ -1172,21 +1172,20 @@ bool
 hakios_speaker_volume(uint32_t below, uint32_t step_ms)
 {
 	if (is_tfa9874()) {
-		uint32_t steps = (below + 6u) / 12u;
-		uint16_t inplev = below >= 168u ? 1u : 0u;
+		/* TFA9874 has no DSP volume stage and only ~12 dB clean hardware step range; keep
+		 * it inside Android's own profile values (speaker vs receiver) and let sound.c
+		 * apply the remaining attenuation cleanly in digital (Q30) without clipping. */
+		uint16_t inplev = below >= 120u ? 1u : 0u;
 		(void)step_ms;
 
 		for (unsigned i = 0; i < 2; i++) {
 			struct amplifier *a = &amplifiers[i];
-			uint32_t target = tfa_base_gain[i] + steps;
+			uint16_t pkg = below >= 120u ? 13u : tfa_base_gain[i];
 
 			if (broken || !a->started) {
 				return false;
 			}
-			if (target > 15u) {
-				target = 15u;
-			}
-			if (!tfa_bf_write(a, 0x6163, (uint16_t)target) || !tfa_bf_write(a, 0x0240, inplev)) {
+			if (!tfa_bf_write(a, 0x6163, pkg) || !tfa_bf_write(a, 0x0240, inplev)) {
 				tfa_power_down_now("TFA9874 volume write failed");
 				return false;
 			}

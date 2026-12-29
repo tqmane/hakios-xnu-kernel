@@ -101,8 +101,52 @@ static LCK_MTX_DECLARE(sound_lock, &sound_lock_group);  /* the path being set up
 
 static uint32_t level, seconds = 3, below = 240, pause_ms = 1000, gain = HAKIOS_GUARD_MAX_GAIN;
 static bool is_mi2s;
+static volatile uint32_t sw_below;      /* residual digital attenuation (eighths of a dB) for TFA9874 */
 static uint32_t guard_as = UINT32_MAX;  /* boot-arg sound_guard_as=N: the guard reckons the amplifiers at most N under (a test) */
 static char last_write[96] = "nothing written";
+
+/* 10^(-n/160), n = 0..47, in Q30: matches guard.c for clean integer digital attenuation on TFA9874. */
+static const uint32_t sw_eighths[48] = {
+	1073741824, 1058400094, 1043277569, 1028371116, 1013677647, 999194121, 984917536, 970844937, 956973408, 943300077,
+	929822112, 916536722, 903441154, 890532697, 877808678, 865266461, 852903448, 840717079, 828704830, 816864213,
+	805192776, 793688102, 782347808, 771169545, 760150998, 749289885, 738583957, 728030996, 717628817, 707375265,
+	697268218, 687305580, 677485290, 667805313, 658263644, 648858308, 639587356, 630448869, 621440953, 612561743,
+	603809400, 595182112, 586678091, 578295576, 570032831, 561888146, 553859832, 545946228,
+};
+
+static void
+sw_set_below(uint32_t total_below)
+{
+	if (is_mi2s) {
+		uint32_t hw = total_below >= 120u ? 96u : 0u;   /* receiver profile gives ~12 dB clean HW attenuation */
+
+		sw_below = total_below > hw ? total_below - hw : 0u;
+	} else {
+		sw_below = 0u;
+	}
+}
+
+static void
+sw_attenuate(int16_t *samples, uint32_t frames)
+{
+	uint32_t n = sw_below;
+	uint64_t scale;
+
+	if (!is_mi2s || n == 0u) {
+		return;
+	}
+	if (n >= 720u) {
+		bzero(samples, (size_t)frames * 4u);
+		return;
+	}
+	scale = sw_eighths[n % 48u];
+	for (uint32_t i = 0; i < n / 48u && scale != 0u; i++) {
+		scale = (scale * 538145694ull) >> 30;
+	}
+	for (uint32_t i = 0; i < frames * 2u; i++) {
+		samples[i] = (int16_t)(((int64_t)samples[i] * (int64_t)scale) >> 30);
+	}
+}
 
 /* ---- what is said: to the loader's log as well, as it happens ---------------------------------------- */
 
@@ -954,6 +998,7 @@ period_fill(unsigned period, bool silent)
 		samples[2 * frame] = sample;
 		samples[2 * frame + 1] = sample;
 	}
+	sw_attenuate(samples, PERIOD_FRAMES);
 	/* the DSP reads memory, not our caches */
 	hakios_cache_clean((uintptr_t)samples, (uintptr_t)samples + PERIOD_BYTES);
 }
@@ -1171,6 +1216,7 @@ period_fill_darwin(unsigned period)
 		hakios_audio_record_fed(samples, kept);
 	}
 	guard_periods++;
+	sw_attenuate(samples, PERIOD_FRAMES);
 	hakios_cache_clean((uintptr_t)samples, (uintptr_t)samples + PERIOD_BYTES);
 }
 
@@ -1289,6 +1335,7 @@ watch(void)
 	uint32_t starts = 0, changes = 0, generation = 0, extra = 0, monitor = 0, monitor_looks = 0;
 
 	guard_level(below);                     /* (from the first sample on: see guard_off()) */
+	sw_set_below(below);
 
 	while (!stopping) {
 		/*
@@ -1323,7 +1370,7 @@ watch(void)
 						given_up = true;
 					}
 				}
-			} else if (on && !hakios_speaker_volume(below + extra, 1)) {
+			} else if (on && (sw_set_below(below + extra), !hakios_speaker_volume(below + extra, 1))) {
 				give_up();
 				on = false;
 				given_up = true;
@@ -1335,6 +1382,7 @@ watch(void)
 			say_when("Darwin plays: the amplifiers are started");
 			starts++;
 			darwin_peak = 0;
+			sw_set_below(below + extra);
 			if (!hakios_speaker_start() || !hakios_speaker_volume(below + extra, 1)) {
 				say("sound: THE AMPLIFIERS DID NOT START\n");
 				give_up();
@@ -1538,6 +1586,7 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 	}
 	/* (the amplifiers are faded in before the tone begins: they fade in on silence, and the tone starts at that level) */
+	sw_set_below(below);
 	if (level >= 3 && !hakios_speaker_volume(below, 50)) {
 		goto out;
 	}
@@ -1601,7 +1650,13 @@ hakios_sound_dsp_up(void)
 	/* boot-arg sound_pause=MS: the pause after each step is said, for the loader to note it (default 1000; 0: none) */
 	PE_parse_boot_argn("sound_pause", &pause_ms, sizeof(pause_ms));
 	PE_parse_boot_argn("sound_guard_as", &guard_as, sizeof(guard_as));
-	PE_parse_boot_argn("sound_gain", &gain, sizeof(gain));
+	if (is_mi2s) {
+		if (!PE_parse_boot_argn("sound_gain", &gain, sizeof(gain))) {
+			gain = 0;       /* TFA9874: avoid AW88261's +12 dB boost that causes clipping */
+		}
+	} else {
+		PE_parse_boot_argn("sound_gain", &gain, sizeof(gain));
+	}
 	if (gain > HAKIOS_GUARD_MAX_GAIN) {
 		gain = HAKIOS_GUARD_MAX_GAIN;
 	}

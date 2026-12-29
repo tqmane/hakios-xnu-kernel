@@ -71,6 +71,7 @@ enum {
 	                                         * says (board/synaptics_tcm.c) */
 	HAKIOS_HAS_HAPTIC_AW8697   = 1u << 24,  /* an Awinic AW8697 vibration motor driver (board/haptic.c) */
 	HAKIOS_HAS_SPEAKER_TFA9874 = 1u << 25,  /* two NXP TFA9874 amplifiers on I2C + MI2S (board/speaker.c, board/sound.c) */
+	HAKIOS_HAS_MODEM_SM8350    = 1u << 26,  /* an SM8350's modem (pil_modem@8b800000, 256 MB, PAS 4, SMP2P 435/428) */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 };
 

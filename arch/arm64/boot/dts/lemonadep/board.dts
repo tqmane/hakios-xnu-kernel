@@ -10,7 +10,7 @@
 
 	features = "buttons-pmic", "touch-synaptics-tcm", "gpu-a660",
 	           "cpufreq-epss", "ddr-rpmh", "display-scan",
-	           "adsp", "mic-wcd938x", "torch-pm8350c", "haptic-aw8697", "speaker-tfa9874", "bluetooth-wcn-uart";
+	           "adsp", "mic-wcd938x", "torch-pm8350c", "haptic-aw8697", "speaker-tfa9874", "bluetooth-wcn-uart", "modem-sm8350";
 
 	// Panel: qcom,mdss_dsi_samsung_amb670yf01_dsc_cmd (1440x3216 DSC command mode).
 	// DCS 0x51 is 2-byte MSB-first (e.g. `51 07 ff` = normal max 2047) per live FDT.
