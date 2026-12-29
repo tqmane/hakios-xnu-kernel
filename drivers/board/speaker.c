@@ -686,12 +686,261 @@ faulty(struct amplifier *a, uint16_t *status)
 	return (*status & SYSST_FAULTS) != 0;
 }
 
+static bool is_tfa9874(void)
+{
+	return hakios_board_has(HAKIOS_HAS_SPEAKER_TFA9874) && !hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261);
+}
+
+/* NXP TFA9874 (OnePlus 9 Pro LE2120) */
+#define TFA_SYS_CTRL            0x00            /* [0] PWDN, [1] I2CR, [3] AMPE, [4] DCA */
+#define TFA_SYS_CTRL1           0x01            /* [2] MANSCONF */
+#define TFA_AUDIO_CTRL          0x02            /* [4] INPLEV */
+#define TFA_REV                 0x03            /* rev 0x0c74 */
+#define TFA_STATUS0             0x10            /* sticky: [2] OTDS, [3] OCDS, [4] UVDS, [7] NOCLK */
+#define TFA_STATUS1             0x11            /* [6] PLLS, [7] CLKS, [13] SWS, [14] AMPS */
+#define TFA_STATUS0_FAULTS      0x009cu
+#define TFA_STATUS1_READY       0x60c0u
+#define TFA_TDMSPKG_REG         0x61            /* [9:6] speaker attenuation, 1.5 dB/step */
+
+static uint16_t tfa_base_gain[2] = { 4, 4 };
+
+static uint16_t
+tfa_le16(const uint8_t *p)
+{
+	return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t
+tfa_le32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static bool
+tfa_bf_write(struct amplifier *a, uint16_t bf, uint16_t val)
+{
+	uint8_t reg = (uint8_t)(bf >> 8);
+	unsigned pos = (bf >> 4) & 0xfu;
+	unsigned len = (bf & 0xfu) + 1u;
+	uint16_t mask = (uint16_t)(((1u << len) - 1u) << pos);
+	uint16_t cur = 0, next;
+
+	if (!register_read(a->address, reg, &cur)) {
+		return false;
+	}
+	next = (uint16_t)((cur & ~mask) | ((uint16_t)(val << pos) & mask));
+	return register_write(a->address, reg, next);
+}
+
+static void
+tfa_power_down_now(const char *why)
+{
+	broken = true;
+	powering_down = true;
+	for (unsigned i = 0; i < 2; i++) {
+		struct amplifier *a = &amplifiers[i];
+		uint16_t r0 = 0;
+
+		if (register_write(a->address, TFA_SYS_CTRL, 0x0001) &&
+		    register_read(a->address, TFA_SYS_CTRL, &r0) &&
+		    (r0 & 0x0009u) == 0x0001u) {
+			a->down_pending = false;
+		} else {
+			a->down_pending = true;
+		}
+		a->started = false;
+	}
+	powering_down = false;
+	say("speaker: TFA9874 powered down (%s)\n", why);
+}
+
+static bool
+tfa_apply_cnt_device(struct amplifier *a, const uint8_t *cnt, uint64_t size)
+{
+	uint16_t ndev;
+	unsigned applied_reg = 0, applied_bf = 0;
+	bool applied_speaker_prof = false;
+	bool found = false;
+
+	if (cnt == NULL || size < 54 || memcmp(cnt, "PM3_01", 6) != 0) {
+		say("speaker: invalid tfa98xx.cnt container header (%llu bytes)\n", (unsigned long long)size);
+		return false;
+	}
+	ndev = tfa_le16(cnt + 40);
+	for (unsigned d = 0; d < ndev; d++) {
+		uint64_t idx_off = 46 + 4ull * d;
+		uint32_t desc, off;
+		uint8_t type, length;
+
+		if (idx_off + 4 > size) {
+			break;
+		}
+		desc = tfa_le32(cnt + idx_off);
+		type = (uint8_t)((desc >> 24) & 0xffu);
+		off = desc & 0xffffffu;
+		if (type != 0 || (uint64_t)off + 12 > size) {
+			continue;
+		}
+		if (cnt[off + 2] != a->address) {
+			continue;
+		}
+		found = true;
+		length = cnt[off];
+		for (unsigned k = 0; k + 1 < length; k++) {
+			uint64_t item_pos = (uint64_t)off + 12 + 4ull * k;
+			uint32_t idesc, ioff;
+			uint8_t it;
+
+			if (item_pos + 4 > size) {
+				break;
+			}
+			idesc = tfa_le32(cnt + item_pos);
+			it = (uint8_t)((idesc >> 24) & 0xffu);
+			ioff = idesc & 0xffffffu;
+			if (it == 2 && (uint64_t)ioff + 5 <= size) {
+				/* nxpTfaRegpatch: { uint8_t reg; uint16_t value; uint16_t mask; } */
+				uint8_t reg = cnt[ioff];
+				uint16_t val = tfa_le16(cnt + ioff + 1);
+				uint16_t mask = tfa_le16(cnt + ioff + 3);
+
+				/* Key2 (0xa0) is unlocked via (reg 0xfb ^ 0x005a) in prepare; skip raw constant here. */
+				if (reg == 0xa0) {
+					continue;
+				}
+				if (mask == 0xffffu) {
+					if (!register_write(a->address, reg, val)) {
+						return false;
+					}
+				} else {
+					uint16_t cur = 0;
+
+					if (!register_read(a->address, reg, &cur) ||
+					    !register_write(a->address, reg, (uint16_t)((cur & ~mask) | (val & mask)))) {
+						return false;
+					}
+				}
+				applied_reg++;
+			} else if (it == 16 && (uint64_t)ioff + 4 <= size) {
+				/* nxpTfaBitfield: { uint16_t value; uint16_t field; } */
+				uint16_t val = tfa_le16(cnt + ioff);
+				uint16_t bf = tfa_le16(cnt + ioff + 2);
+
+				if (!tfa_bf_write(a, bf, val)) {
+					return false;
+				}
+				applied_bf++;
+			} else if (it == 1 && !applied_speaker_prof && (uint64_t)ioff + 8 <= size) {
+				uint8_t plen = cnt[ioff];
+				uint32_t nd = tfa_le32(cnt + ioff + 4);
+				uint32_t noff = nd & 0xffffffu;
+
+				if ((uint64_t)noff + 8 > size || strcmp((const char *)(cnt + noff), "speaker") != 0) {
+					continue;
+				}
+				applied_speaker_prof = true;
+				for (unsigned j = 0; j + 1 < plen; j++) {
+					uint64_t ppos = (uint64_t)ioff + 8 + 4ull * j;
+					uint32_t pdesc, poff;
+
+					if (ppos + 4 > size) {
+						break;
+					}
+					pdesc = tfa_le32(cnt + ppos);
+					if (((pdesc >> 24) & 0xffu) != 16) {
+						continue;
+					}
+					poff = pdesc & 0xffffffu;
+					if ((uint64_t)poff + 4 <= size) {
+						uint16_t val = tfa_le16(cnt + poff);
+						uint16_t bf = tfa_le16(cnt + poff + 2);
+
+						if (!tfa_bf_write(a, bf, val)) {
+							return false;
+						}
+						applied_bf++;
+					}
+				}
+			}
+		}
+		break;
+	}
+	if (!found) {
+		say("speaker: no TFA9874 device entry for %#x in tfa98xx.cnt\n", a->address);
+		return false;
+	}
+	say("speaker: TFA9874 %s: applied tfa98xx.cnt (%u regs, %u bitfields, speaker profile %s)\n",
+	    a->where, applied_reg, applied_bf, applied_speaker_prof ? "yes" : "no");
+	return true;
+}
+
 bool
 hakios_speaker_prepare(const uint8_t *acf, uint64_t size)
 {
-	if (hakios_board_has(HAKIOS_HAS_SPEAKER_TFA9874) && !hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261)) {
-		say("speaker: TFA9874 playback not enabled yet (use sound=1..2)\n");
-		return false;
+	if (is_tfa9874()) {
+		static const uint16_t rev_0c74[][2] = {
+			{ 0x02, 0x22c8 }, { 0x52, 0x57dc }, { 0x53, 0x003e }, { 0x56, 0x0400 },
+			{ 0x61, 0x0110 }, { 0x6f, 0x00a5 }, { 0x70, 0x07f8 }, { 0x73, 0x0047 },
+			{ 0x74, 0x5098 }, { 0x75, 0x8d28 }, { 0x80, 0x0000 }, { 0x83, 0x0799 },
+			{ 0x84, 0x0081 },
+		};
+
+		if (hakios_board()->pins.tlmm == 0 || !wired()) {
+			say("speaker: incomplete board wiring for TFA9874\n");
+			return false;
+		}
+		if (tlmm == 0) {
+			tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
+		}
+		broken = false;
+		say("speaker: preparing NXP TFA9874 amplifiers from tfa98xx.cnt\n");
+		show_pins();
+		for (unsigned i = 0; i < 2; i++) {
+			struct amplifier *a = &amplifiers[i];
+			uint16_t rev = 0, fb = 0, r0 = 0, r61 = 0;
+
+			a->prepared = false;
+			a->started = false;
+			if (!register_read(a->address, TFA_REV, &rev) || (rev & 0x00ffu) != 0x74u) {
+				say("speaker: TFA9874 %s: unexpected REV 0x%04x\n", a->where, rev);
+				tfa_power_down_now("unexpected TFA9874 revision");
+				return false;
+			}
+			if (!register_write(a->address, TFA_SYS_CTRL, 0x0003)) {
+				tfa_power_down_now("TFA9874 reset failed");
+				return false;
+			}
+			wait_ms(2);
+			if (!register_write(a->address, 0x0f, 0x5a6b) ||
+			    !register_read(a->address, 0xfb, &fb) ||
+			    !register_write(a->address, 0xa0, (uint16_t)(fb ^ 0x005au)) ||
+			    !register_write(a->address, 0xa1, 0x005a)) {
+				tfa_power_down_now("TFA9874 unlock failed");
+				return false;
+			}
+			for (unsigned r = 0; r < sizeof(rev_0c74) / sizeof(rev_0c74[0]); r++) {
+				if (!register_write(a->address, (uint8_t)rev_0c74[r][0], rev_0c74[r][1])) {
+					tfa_power_down_now("TFA9874 rev 0x0c74 init failed");
+					return false;
+				}
+			}
+			if (!tfa_apply_cnt_device(a, acf, size)) {
+				tfa_power_down_now("tfa98xx.cnt apply failed");
+				return false;
+			}
+			if (!register_read(a->address, TFA_TDMSPKG_REG, &r61)) {
+				tfa_power_down_now("TFA9874 gain read failed");
+				return false;
+			}
+			tfa_base_gain[i] = (uint16_t)((r61 >> 6) & 0xfu);
+			if (!register_read(a->address, TFA_SYS_CTRL, &r0) ||
+			    !register_write(a->address, TFA_SYS_CTRL, (uint16_t)((r0 & ~0x0008u) | 0x0001u))) {
+				tfa_power_down_now("TFA9874 standby failed");
+				return false;
+			}
+			a->prepared = true;
+			say("speaker: TFA9874 %s prepared (REV 0x%04x, base TDMSPKG %u)\n", a->where, rev, tfa_base_gain[i]);
+		}
+		return true;
 	}
 	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261) || hakios_board()->pins.tlmm == 0) {
 		say("speaker: not on this board: its board.dts lists no \"speaker-aw88261\", or its SoC file has no pins { }\n");
@@ -791,9 +1040,48 @@ hakios_speaker_prepare(const uint8_t *acf, uint64_t size)
 bool
 hakios_speaker_start(void)
 {
-	if (hakios_board_has(HAKIOS_HAS_SPEAKER_TFA9874) && !hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261)) {
-		say("speaker: TFA9874 playback not enabled yet (use sound=1..2)\n");
-		return false;
+	if (is_tfa9874()) {
+		if (broken || !amplifiers[0].prepared || !amplifiers[1].prepared) {
+			return false;
+		}
+		for (unsigned i = 0; i < 2; i++) {
+			struct amplifier *a = &amplifiers[i];
+			uint16_t r0 = 0, st0 = 0, st1 = 0;
+			bool locked = false;
+
+			if (!tfa_bf_write(a, 0x0120, 1) ||
+			    !register_read(a->address, TFA_SYS_CTRL, &r0) ||
+			    !register_write(a->address, TFA_SYS_CTRL, (uint16_t)((r0 & ~0x0001u) | 0x0018u))) {
+				tfa_power_down_now("TFA9874 power-up write failed");
+				return false;
+			}
+			a->started = true;
+			for (unsigned tries = 0; tries < 50; tries++) {
+				if (!register_read(a->address, TFA_STATUS1, &st1)) {
+					tfa_power_down_now("TFA9874 STATUS1 read failed");
+					return false;
+				}
+				if ((st1 & TFA_STATUS1_READY) == TFA_STATUS1_READY) {
+					locked = true;
+					break;
+				}
+				wait_ms(1);
+			}
+			(void)register_read(a->address, TFA_STATUS0, &st0); /* clear power-up latches */
+			wait_ms(1);
+			if (!register_read(a->address, TFA_STATUS0, &st0) ||
+			    !register_read(a->address, TFA_STATUS1, &st1)) {
+				tfa_power_down_now("TFA9874 post-start status read failed");
+				return false;
+			}
+			if (!locked || (st0 & TFA_STATUS0_FAULTS) != 0) {
+				say("speaker: TFA9874 %s FAILED to lock (STATUS0=0x%04x, STATUS1=0x%04x)\n", a->where, st0, st1);
+				tfa_power_down_now("TFA9874 did not lock or reported fault");
+				return false;
+			}
+			say("speaker: TFA9874 %s STARTED (STATUS0=0x%04x, STATUS1=0x%04x)\n", a->where, st0, st1);
+		}
+		return true;
 	}
 	/*
 	 * Both prepared, before either is started. A preparing that stopped at the second (another chip there, its fuses
@@ -875,9 +1163,27 @@ hakios_speaker_start(void)
 bool
 hakios_speaker_volume(uint32_t below, uint32_t step_ms)
 {
-	if (hakios_board_has(HAKIOS_HAS_SPEAKER_TFA9874) && !hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261)) {
-		say("speaker: TFA9874 playback not enabled yet (use sound=1..2)\n");
-		return false;
+	if (is_tfa9874()) {
+		uint32_t steps = (below + 6u) / 12u;
+		uint16_t inplev = below >= 168u ? 1u : 0u;
+		(void)step_ms;
+
+		for (unsigned i = 0; i < 2; i++) {
+			struct amplifier *a = &amplifiers[i];
+			uint32_t target = tfa_base_gain[i] + steps;
+
+			if (broken || !a->started) {
+				return false;
+			}
+			if (target > 15u) {
+				target = 15u;
+			}
+			if (!tfa_bf_write(a, 0x6163, (uint16_t)target) || !tfa_bf_write(a, 0x0240, inplev)) {
+				tfa_power_down_now("TFA9874 volume write failed");
+				return false;
+			}
+		}
+		return hakios_speaker_healthy();
 	}
 	uint16_t status;
 
@@ -934,6 +1240,29 @@ hakios_speaker_volume(uint32_t below, uint32_t step_ms)
 bool
 hakios_speaker_healthy(void)
 {
+	if (is_tfa9874()) {
+		for (unsigned i = 0; i < 2; i++) {
+			struct amplifier *a = &amplifiers[i];
+			uint16_t st0 = 0;
+
+			if (broken) {
+				return false;
+			}
+			if (!a->started) {
+				continue;
+			}
+			if (!register_read(a->address, TFA_STATUS0, &st0)) {
+				tfa_power_down_now("TFA9874 STATUS0 read failed");
+				return false;
+			}
+			if ((st0 & TFA_STATUS0_FAULTS) != 0) {
+				say("speaker: TFA9874 %s fault STATUS0=0x%04x\n", a->where, st0);
+				tfa_power_down_now("TFA9874 reports fault");
+				return false;
+			}
+		}
+		return true;
+	}
 	for (unsigned i = 0; i < 2; i++) {
 		struct amplifier *a = &amplifiers[i];
 		uint16_t status;
@@ -978,6 +1307,26 @@ monitor_row(const struct amplifier *a, bool temperature, int value, int before)
 uint32_t
 hakios_speaker_monitor(bool tell)
 {
+	if (is_tfa9874()) {
+		if (!hakios_speaker_healthy()) {
+			return 0;
+		}
+		if (tell) {
+			for (unsigned i = 0; i < 2; i++) {
+				struct amplifier *a = &amplifiers[i];
+				uint16_t st0 = 0, st1 = 0;
+
+				if (!a->started) {
+					continue;
+				}
+				if (register_read(a->address, TFA_STATUS0, &st0) &&
+				    register_read(a->address, TFA_STATUS1, &st1)) {
+					say("speaker: TFA9874 %s: STATUS0=0x%04x STATUS1=0x%04x\n", a->where, st0, st1);
+				}
+			}
+		}
+		return 0;
+	}
 	uint32_t wanted = 0;
 
 	for (unsigned i = 0; i < 2; i++) {
@@ -1024,7 +1373,35 @@ hakios_speaker_monitor(bool tell)
 void
 hakios_speaker_stop(void)
 {
-	if (hakios_board_has(HAKIOS_HAS_SPEAKER_TFA9874) && !hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261)) {
+	if (is_tfa9874()) {
+		if (broken) {
+			tfa_power_down_now("retry power-down");
+			return;
+		}
+		for (unsigned i = 0; i < 2; i++) {
+			struct amplifier *a = &amplifiers[i];
+			uint16_t r0 = 0;
+
+			if (!a->started) {
+				continue;
+			}
+			if (!register_read(a->address, TFA_SYS_CTRL, &r0) ||
+			    !register_write(a->address, TFA_SYS_CTRL, (uint16_t)(r0 & ~0x0008u))) {
+				tfa_power_down_now("TFA9874 AMPE=0 failed");
+				return;
+			}
+			wait_ms(1);
+			if (!register_read(a->address, TFA_SYS_CTRL, &r0) ||
+			    !register_write(a->address, TFA_SYS_CTRL, (uint16_t)(r0 | 0x0001u)) ||
+			    !register_read(a->address, TFA_SYS_CTRL, &r0) ||
+			    (r0 & 0x0009u) != 0x0001u) {
+				tfa_power_down_now("TFA9874 PWDN=1 failed");
+				return;
+			}
+			a->started = false;
+			a->down_pending = false;
+			say("speaker: THE TFA9874 AMPLIFIER %s IS POWERED DOWN\n", a->where);
+		}
 		return;
 	}
 	if (broken) {
@@ -1063,7 +1440,17 @@ hakios_speaker_stop(void)
 void
 hakios_speaker_quiesce(void)
 {
-	if (hakios_board_has(HAKIOS_HAS_SPEAKER_TFA9874) && !hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261)) {
+	if (is_tfa9874()) {
+		bool any = false;
+
+		for (unsigned i = 0; i < 2; i++) {
+			any |= amplifiers[i].started || amplifiers[i].down_pending;
+		}
+		if (!any || tlmm == 0) {
+			return;
+		}
+		leaving = true;
+		tfa_power_down_now("quiesce");
 		return;
 	}
 	bool any = false, interrupted;

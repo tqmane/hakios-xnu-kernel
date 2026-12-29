@@ -1458,10 +1458,11 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 		    "the port, a stream with a test tone, and the amplifiers", seconds);
 	}
 	if (level >= 3) {
-		acf = hakios_adsp_fw_file("aw882xx_acf.bin", &acf_size);
+		const char *cfg_name = is_mi2s ? "tfa98xx.cnt" : "aw882xx_acf.bin";
+
+		acf = hakios_adsp_fw_file(cfg_name, &acf_size);
 		if (acf == NULL) {
-			say("sound: no aw882xx_acf.bin in fw/ of the small image nor /fw of the root: put the phone's "
-			    "/vendor/firmware/aw882xx_acf.bin into firmware/BOARD/fw/ (iOS 26/27) or fw-audio/ (16.5)\n");
+			say("sound: no %s in fw/ of the small image nor /fw of the root\n", cfg_name);
 			goto out;
 		}
 	}
@@ -1585,10 +1586,6 @@ hakios_sound_dsp_up(void)
 	apps_smmu.phys = hakios_board()->smmu.apps;
 	if (level > 4) {
 		level = 4;
-	}
-	if (is_mi2s && level > 2) {
-		say("sound: TFA9874 playback not enabled yet: clamping sound=%u to sound=2\n", level);
-		level = 2;
 	}
 	PE_parse_boot_argn("sound_secs", &seconds, sizeof(seconds));
 	PE_parse_boot_argn("sound_below", &below, sizeof(below));
