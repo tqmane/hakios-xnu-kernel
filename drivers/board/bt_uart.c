@@ -28,7 +28,9 @@
 
 static vm_offset_t se, gcc, tlmm, wrapper, db, rsc_base, enable_read, enable_write;
 static bool returning, enable_changed, uart_changed, pins_changed, rcg_changed;
-static uint32_t rail[8], rf_clock, saved_rcg[5], saved_pins[5];
+static uint32_t rail[8], rf_clock, saved_rcg[5], saved_pins[5], saved_en_pin;
+static uint32_t source_hz = 7372800u, clock_select = 0u;
+static bool dfs;
 static struct hakios_cc gcc_cc = { .name = "gcc" };
 static struct hakios_cc_journal gcc_votes;      /* the votes clocks_on() added: dropped at cleanup */
 static unsigned rails_added;
@@ -36,6 +38,12 @@ static bool rf_added;
 #define W (&hakios_board()->bluetooth)
 #define HAKIOS_TLMM tlmm
 #include "tlmm.h"
+
+#define RCG_DFSR                0x14
+#define RCG_PERF_CFG(l)         (0x1c + 4 * (l))
+#define RCG_PERF_M(l)           (0x5c + 4 * (l))
+#define RCG_PERF_N(l)           (0x9c + 4 * (l))
+#define XO_HZ                   19200000u
 
 /* RPMh's shared polling helper must spin, never sleep, when the other cores have been stopped. */
 static void
@@ -107,7 +115,7 @@ resources(void)
 		hakios_say("bt-uart: invalid command database\n");
 		return false;
 	}
-	for (unsigned i = 0; i <= W->supply_count; i++) {
+	for (unsigned i = 0; i < W->supply_count + (W->rf_clock != NULL ? 1u : 0u); i++) {
 		const char *name = i == W->supply_count ? W->rf_clock : W->supplies[i];
 		uint32_t address = hakios_cmd_db_address(header, hakios_board()->rpmh.cmd_db_size, name);
 
@@ -125,12 +133,56 @@ resources(void)
 	return true;
 }
 
-/* The engine's three clocks running (the halt registers bluetooth { } names: bit 31 is set while a clock is off) */
+static uint32_t
+rcg_rate(uint32_t cfg, uint32_t m, uint32_t not_n_minus_m)
+{
+	static const uint32_t parent[8] = { XO_HZ, 600000000, 0, 0, 0, 0, 300000000, 0 };
+	uint64_t hz = parent[(cfg >> 8) & 7];
+	uint32_t divider = cfg & 0x1f, mode = (cfg >> 12) & 3;
+
+	if (divider) {
+		hz = hz * 2 / (divider + 1);
+	}
+	if (mode) {
+		uint32_t n = (~not_n_minus_m & 0xffff) + (m & 0xffff);
+
+		if (n) {
+			hz = hz * (m & 0xffff) / n;
+		}
+	}
+	return (uint32_t)hz;
+}
+
+static bool
+preset_for(unsigned sampling)
+{
+	uint32_t want = 115200u * sampling, best = 0, level = 0;
+
+	for (uint32_t l = 0; l < 8; l++) {
+		uint32_t hz = rcg_rate(rd(RCG(RCG_PERF_CFG(l))), rd(RCG(RCG_PERF_M(l))), rd(RCG(RCG_PERF_N(l))));
+
+		if (hz >= want && hz % want == 0 && (best == 0 || hz < best)) {
+			best = hz;
+			level = l;
+		}
+	}
+	if (best == 0) {
+		hakios_say("bt-uart: no DFSR preset rate is a multiple of %u Hz\n", want);
+		return false;
+	}
+	source_hz = best;
+	clock_select = level;
+	return true;
+}
+
+/* The engine's three clocks running (HW_CTL branches report idle via bit 1) */
 static bool
 engine_clocked(void)
 {
 	for (unsigned i = 0; i < 3; i++) {
-		if (rd(gcc + W->clocks[i]) & (1u << 31)) {
+		uint32_t v = rd(gcc + W->clocks[i]);
+
+		if ((v & (1u << 31)) && !(v & 2u)) {
 			return false;
 		}
 	}
@@ -164,11 +216,19 @@ static bool
 inspect(void)
 {
 	struct hakios_spmi arb = { 0 };         /* (all of it set by hakios_spmi_map; a compiler that cannot see so is told) */
-	bool mapped = hakios_spmi_map(&arb);
+	bool mapped = false;
 	static const uint8_t regs[] = { 0x05, 0x40, 0x41, 0x42, 0x44, 0x45, 0x46 };
 
-	hakios_say("bt-uart: GCC votes %#x, halt %#x %#x %#x; RCG cmd %#x cfg %#x\n", rd(VOTE),
-	    rd(gcc + W->clocks[0]), rd(gcc + W->clocks[1]), rd(gcc + W->clocks[2]), rd(RCG(0)), rd(RCG(4)));
+	hakios_say("bt-uart: GCC votes %#x, halt %#x %#x %#x; RCG cmd %#x cfg %#x dfsr %#x\n", rd(VOTE),
+	    rd(gcc + W->clocks[0]), rd(gcc + W->clocks[1]), rd(gcc + W->clocks[2]), rd(RCG(0)), rd(RCG(4)),
+	    rd(RCG(RCG_DFSR)));
+	if (rd(RCG(RCG_DFSR)) & 1u) {
+		for (uint32_t l = 0; l < 8; l++) {
+			uint32_t pcfg = rd(RCG(RCG_PERF_CFG(l))), pm = rd(RCG(RCG_PERF_M(l))), pn = rd(RCG(RCG_PERF_N(l)));
+			hakios_say("bt-uart: DFSR preset %u: %u Hz (cfg %#x m %#x n %#x)\n", l,
+			    rcg_rate(pcfg, pm, pn), pcfg, pm, pn);
+		}
+	}
 	for (unsigned i = 0; i < 5; i++) {
 		unsigned pin = i == 4 ? W->sw_ctrl : W->uart_pins[i];
 
@@ -180,6 +240,13 @@ inspect(void)
 	} else if (!engine_ready()) {
 		return false;
 	}
+	if (W->enable_gpio >= 0) {
+		saved_en_pin = rd(GPIO_CFG((unsigned)W->enable_gpio));
+		hakios_say("bt-uart: BT_EN TLMM gpio%d cfg %#x level %u\n", W->enable_gpio, saved_en_pin,
+		    gpio_get((unsigned)W->enable_gpio));
+		return resources();
+	}
+	mapped = hakios_spmi_map(&arb);
 	if (!mapped) {
 		hakios_say("bt-uart: unsupported SPMI arbiter version %#x; stopping\n", arb.version);
 		return false;
@@ -227,29 +294,41 @@ power_on(void)
 		hakios_say("bt-uart: supply %s %u mV on\n", W->supplies[i], W->supply_mv[i]);
 		/* Remember even an unacknowledged request: it may have reached the resource. */
 		rails_added = i + 1;
-		if (!rpmh_write(address, value, W->supplies[i][0] == 'L' ? 3 : 2)) {
+		if (!rpmh_write(address, value, (W->supplies[i][0] == 'L' || W->supplies[i][0] == 'l') ? 3 : 2)) {
 			return false;
 		}
 	}
-	uint32_t address = rf_clock + 4, value = 1;
+	if (W->rf_clock != NULL) {
+		uint32_t address = rf_clock + 4, value = 1;
 
-	rf_added = true;
-	hakios_say("bt-uart: RF clock %s on\n", W->rf_clock);
-	if (!rpmh_write(&address, &value, 1)) {
-		return false;
+		rf_added = true;
+		hakios_say("bt-uart: RF clock %s on\n", W->rf_clock);
+		if (!rpmh_write(&address, &value, 1)) {
+			return false;
+		}
 	}
 	/* Controller power/reset timing from the vendor Bluetooth power sequence. */
 	sleep_ms(5);
 	enable_changed = true;
-	hakios_say("bt-uart: BT_EN low for 10 ms\n");
-	if (!pmic_write(0x44, 0) || !pmic_write(0x40, 1) || !pmic_write(0x46, 0x80)) {
-		return false;
+	if (W->enable_gpio >= 0) {
+		hakios_say("bt-uart: BT_EN (gpio%d) low for 50 ms\n", W->enable_gpio);
+		gpio_configure((unsigned)W->enable_gpio, 0, PULL_NONE, 2, true);
+		gpio_set((unsigned)W->enable_gpio, false);
+		sleep_ms(50);
+		gpio_set((unsigned)W->enable_gpio, true);
+		hakios_say("bt-uart: BT_EN (gpio%d) high\n", W->enable_gpio);
+		sleep_ms(50);
+	} else {
+		hakios_say("bt-uart: BT_EN low for 10 ms\n");
+		if (!pmic_write(0x44, 0) || !pmic_write(0x40, 1) || !pmic_write(0x46, 0x80)) {
+			return false;
+		}
+		sleep_ms(10);
+		if (!pmic_write(0x44, 0x80)) {
+			return false;
+		}
+		hakios_say("bt-uart: BT_EN high\n");
 	}
-	sleep_ms(10);
-	if (!pmic_write(0x44, 0x80)) {
-		return false;
-	}
-	hakios_say("bt-uart: BT_EN high\n");
 	pins_changed = true;
 	gpio_configure(W->sw_ctrl, 0, PULL_NONE, 2, false);
 	for (unsigned i = 0; i < 200 && !gpio_get(W->sw_ctrl); i++) {
@@ -273,6 +352,20 @@ wait_clear(vm_offset_t address, uint32_t mask, unsigned tries)
 }
 
 static bool
+branch_on(vm_offset_t cbcr, unsigned tries)
+{
+	for (unsigned i = 0; i < tries; i++) {
+		uint32_t v = rd(cbcr);
+
+		if (!(v & (1u << 31)) || (v & 2u)) {
+			return true;
+		}
+		bt_wait_us(10);
+	}
+	return false;
+}
+
+static bool
 clocks_on(void)
 {
 	uint32_t mask = 0;
@@ -283,10 +376,18 @@ clocks_on(void)
 	gcc_cc.base = gcc;
 	(void)hakios_cc_votes_on(&gcc_votes, &gcc_cc, W->vote_register, mask, "qup");
 	for (unsigned i = 0; i < 3; i++) {
-		if (!wait_clear(gcc + W->clocks[i], 1u << 31, 1000)) {
-			hakios_say("bt-uart: GCC clock %u stays off\n", i);
+		if (!branch_on(gcc + W->clocks[i], 1000)) {
+			hakios_say("bt-uart: GCC clock %u stays off (%#x)\n", i, rd(gcc + W->clocks[i]));
 			return false;
 		}
+	}
+	dfs = (rd(RCG(RCG_DFSR)) & 1u) != 0;
+	if (dfs) {
+		if (!preset_for(16) && !preset_for(32)) {
+			return false;
+		}
+		hakios_say("bt-uart: GCC clocks on, DFSR preset %u (%u Hz)\n", clock_select, source_hz);
+		return true;
 	}
 	if (!wait_clear(RCG(0), 1, 500)) {
 		hakios_say("bt-uart: RCG already busy\n");
@@ -306,6 +407,8 @@ clocks_on(void)
 		hakios_say("bt-uart: RCG update timed out\n");
 		return false;
 	}
+	source_hz = 7372800u;
+	clock_select = 0;
 	hakios_say("bt-uart: GCC clocks on, SE source 7372800 Hz\n");
 	return true;
 }
@@ -314,7 +417,10 @@ static bool
 uart_init(unsigned sampling, bool flow)
 {
 	uint32_t depth = (rd(SE(0xe24)) >> 16) & 0x3f;
-	unsigned div = 7372800 / (115200 * sampling);
+	if (dfs && (source_hz % (115200u * sampling)) != 0 && !preset_for(sampling)) {
+		return false;
+	}
+	unsigned div = source_hz / (115200u * sampling);
 
 	if (depth < 4 || ((rd(SE(0xe24)) >> 24) & 0x3f) != 32) {
 		hakios_say("bt-uart: unsupported TX FIFO geometry %#x\n", rd(SE(0xe24)));
@@ -362,12 +468,12 @@ uart_init(unsigned sampling, bool flow)
 	wr(SE(0x284), 0x0007b8ee);
 	wr(SE(0x288), 0x000fbeee);
 	wr(SE(0x254), 0);
-	wr(SE(0x7c), 0);
+	wr(SE(0x7c), clock_select);
 	wr(SE(0x48), (div << 4) | 1);
 	wr(SE(0x4c), (div << 4) | 1);
 	wr(SE(0x630), START);             /* UART_START_READ, once for both commands */
-	hakios_say("bt-uart: UART 115200 8N1, %s, sampling %u divider %u, RX started\n", flow ? "CTS/RTS" : "no flow control",
-	    sampling, div);
+	hakios_say("bt-uart: UART 115200 8N1, %s, clk_sel %u src %u Hz sampling %u divider %u, RX started\n",
+	    flow ? "CTS/RTS" : "no flow control", clock_select, source_hz, sampling, div);
 	return true;
 }
 
@@ -725,7 +831,12 @@ static void
 bt_cleanup(void)
 {
 	if (enable_changed) {
-		(void)pmic_write(0x44, 0);
+		if (W->enable_gpio >= 0) {
+			gpio_set((unsigned)W->enable_gpio, false);
+			wr(GPIO_CFG((unsigned)W->enable_gpio), saved_en_pin);
+		} else {
+			(void)pmic_write(0x44, 0);
+		}
 		enable_changed = false;
 		hakios_say("bt-uart: BT_EN low at quiesce\n");
 	}
@@ -965,8 +1076,9 @@ hakios_bt_uart_init(void)
 	}
 	const struct hakios_board *b = hakios_board();
 
-	if (!W->serial_engine || !W->wrapper || !W->supply_count || W->supply_count > 8 || !W->rf_clock ||
-	    !b->clocks.gcc || !b->pins.tlmm || !b->rpmh.rsc || !b->rpmh.cmd_db || !b->spmi.channels) {
+	if (!W->serial_engine || !W->wrapper || !W->supply_count || W->supply_count > 8 ||
+	    !b->clocks.gcc || !b->pins.tlmm || !b->rpmh.rsc || !b->rpmh.cmd_db ||
+	    (W->enable_gpio < 0 && (!W->enable_ppid || !b->spmi.channels))) {
 		hakios_say("bt-uart: incomplete bluetooth { }, clocks { }, pins { }, rpmh { } or spmi { }\n");
 		return;
 	}
