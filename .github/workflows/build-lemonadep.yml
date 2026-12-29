@@ -108,9 +108,9 @@ jobs:
 
       - name: Build ArcturusEngine.bundle (optional Phase 4)
         if: ${{ github.event.inputs.build_arcturus == 'true' }}
-        continue-on-error: true
         env:
           BUILD: 24B119
+          ARCTURUS_CHIP: a660
         run: |
           IOS_DIR="$(cd .. && pwd)/ios27"
           export IOS="$IOS_DIR" OBJ="$IOS_DIR/obj"

@@ -36,6 +36,10 @@ HAKIOS    ?= $(if $(wildcard ../../kernel/env.sh),../..,$(if $(wildcard ../kerne
 XNUDEPS   ?= $(abspath $(HAKIOS))/xnu-deps
 # arm64 for iOS 16.5; arm64e for iOS 26 and 27, whose processes load no other (darwin/userland/arcturus.sh)
 IOS_ARCH  ?= arm64
+ARCTURUS_CHIP ?=
+ifeq ($(ARCTURUS_CHIP),a660)
+override CXXFLAGS += -DARCTURUS_CHIP_A660
+endif
 -include tools/kernels.mk
 -include tools/compiler.mk
 ifneq ($(strip $(MESA)),)
