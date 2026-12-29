@@ -772,7 +772,9 @@ teardown(const char *why)
 		tell("SMMU ctx %u restored\n", smmu_ctx);
 	}
 	if (fw_owned && fw_data != NULL && !quiescing) {
-		kfree_data((void *)(uintptr_t)fw_data, fw_size);
+		void *buf = (void *)(uintptr_t)fw_data;
+
+		kfree_data(buf, fw_size);
 		fw_data = NULL;
 		fw_size = 0;
 		fw_owned = false;
