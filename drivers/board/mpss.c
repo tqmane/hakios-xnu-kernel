@@ -1900,7 +1900,7 @@ static uint32_t ipa_fw_memory = 0x8b710000u, ipa_fw_size = 0xa000u;
  * status (bit 0: the GSI firmware is enabled) and error log, for our execution environment.
  */
 static struct block ipa_regs = { "ipa", 0x01e40000, 0x1000 };
-static struct block ipa_sram = { "ipa-shared", 0x01e50000, 0x4000 };  /* the local memory: 0x3000 bytes (SHARED_MEM_SIZE) */
+static struct block ipa_sram = { "ipa-shared", 0x01e50000, 0x6000 };  /* the local memory: 0x3000 (v4.11) / 0x4850 (v4.9) bytes */
 static struct block gsi_ee0 = { "gsi-ee0", 0x01e16000, 0x1000 };
 
 static void
@@ -1939,18 +1939,29 @@ ipa_memory_init(void)
 {
 	static const struct {
 		uint16_t offset, canaries;
-	} regions[] = {
+	} regions_v411[] = {
 		/* Android's _ipa_init_sram_v3() for IPA 4.11 (its ipa_4_11_mem_part): two before each table and the modem's
 		 * headers and processing contexts, one 16 bytes before the NAT table (0x17a0) and the modem's quota statistics
 		 * (0x1d00), two before the modem's region (0x27d8), one at the end */
 		{ 0x0288, 2 }, { 0x0308, 2 }, { 0x0388, 2 }, { 0x0408, 2 }, { 0x0488, 2 }, { 0x0508, 2 }, { 0x0588, 2 }, { 0x0608, 2 },
 		{ 0x0688, 2 }, { 0x0ad0, 2 }, { 0x1794, 1 }, { 0x1cf4, 1 }, { 0x27d8, 2 }, { 0x3000, 1 },
 	};
-	const uint32_t size = 0x3000;
+	static const struct {
+		uint16_t offset, canaries;
+	} regions_v49[] = {
+		/* Android's _ipa_init_sram_v3() for IPA 4.9 (its ipa_4_9_mem_part) */
+		{ 0x0288, 2 }, { 0x0308, 2 }, { 0x0388, 2 }, { 0x0408, 2 }, { 0x0488, 2 }, { 0x0508, 2 }, { 0x0588, 2 }, { 0x0608, 2 },
+		{ 0x0688, 2 }, { 0x0ad0, 2 }, { 0x17f4, 1 }, { 0x2504, 1 }, { 0x2fe8, 2 }, { 0x3800, 1 },
+	};
+	const bool v49 = hakios_board_has(HAKIOS_HAS_MODEM_SM8350);
+	const typeof(regions_v411[0]) *regions = v49 ? regions_v49 : regions_v411;
+	const unsigned region_count = v49 ? (unsigned)(sizeof(regions_v49) / sizeof(regions_v49[0])) :
+	    (unsigned)(sizeof(regions_v411) / sizeof(regions_v411[0]));
+	const uint32_t size = v49 ? 0x4850 : 0x3000;
 
 	/*
-	 * (the offset is the IPA's register's, up to half a megabyte, and the local memory is mapped as 0x4000 bytes: its
-	 * 0x3000, the canaries before the regions among them, are written only where they lie inside that)
+	 * (the offset is the IPA's register's, up to half a megabyte, and the local memory is mapped as 0x6000 bytes: its
+	 * 0x3000 / 0x4850, the canaries before the regions among them, are written only where they lie inside that)
 	 */
 	if ((uint64_t)ipa_mem_offset + size > ipa_sram.size) {
 		printf("mpss: ipa: its local memory said to begin at offset %#x: %#x bytes from there are not inside the %#x mapped; "
@@ -1963,7 +1974,7 @@ ipa_memory_init(void)
 	for (uint32_t at = 0x288; at < size; at += 4) {
 		wr(ipa_sram.base + ipa_mem_offset + at, 0);
 	}
-	for (unsigned r = 0; r < sizeof(regions) / sizeof(regions[0]); r++) {
+	for (unsigned r = 0; r < region_count; r++) {
 		for (unsigned c = 1; c <= regions[r].canaries; c++) {
 			wr(ipa_sram.base + ipa_mem_offset + regions[r].offset - 4 * c, 0xdeadbeef);
 		}
@@ -2003,14 +2014,23 @@ static void
 ipa_hardware_init(void)
 {
 	static const uint8_t source[5] = { 6, 8, 18, 2, 15 };  /* packet contexts, descriptor lists, descriptor buffers, HPS DMARs, ACK entries: group 0 (UL/DL) */
+	const bool v49 = hakios_board_has(HAKIOS_HAS_MODEM_SM8350);
 	uint32_t value;
 
 	need(&ipa_regs);
-	/* QSB: 12 outstanding writes, 13 reads of 120 beats on the DDR master (ipa3_qmb_outstanding[IPA_4_11]) */
-	value = rd(ipa_regs.base + IPA_QSB_MAX_WRITES);
-	wr(ipa_regs.base + IPA_QSB_MAX_WRITES, (value & ~0xfu) | 12);
-	value = rd(ipa_regs.base + IPA_QSB_MAX_READS);
-	wr(ipa_regs.base + IPA_QSB_MAX_READS, (value & ~0x00ff000fu) | 13 | 120u << 16);
+	if (v49) {
+		/* QSB: 8 outstanding writes, 16 reads of 120 beats on the DDR master (ipa3_qmb_outstanding[IPA_4_9]) */
+		value = rd(ipa_regs.base + IPA_QSB_MAX_WRITES);
+		wr(ipa_regs.base + IPA_QSB_MAX_WRITES, (value & ~0x3fu) | 8);
+		value = rd(ipa_regs.base + IPA_QSB_MAX_READS);
+		wr(ipa_regs.base + IPA_QSB_MAX_READS, (value & ~0x00ff003fu) | 16 | (120u << 16));
+	} else {
+		/* QSB: 12 outstanding writes, 13 reads of 120 beats on the DDR master (ipa3_qmb_outstanding[IPA_4_11]) */
+		value = rd(ipa_regs.base + IPA_QSB_MAX_WRITES);
+		wr(ipa_regs.base + IPA_QSB_MAX_WRITES, (value & ~0xfu) | 12);
+		value = rd(ipa_regs.base + IPA_QSB_MAX_READS);
+		wr(ipa_regs.base + IPA_QSB_MAX_READS, (value & ~0x00ff000fu) | 13 | 120u << 16);
+	}
 	/* Qtime: the divider off, the timestamps and pulse generators as Android leaves them, the divider 192 on */
 	wr(ipa_regs.base + IPA_TIMERS_XO_CLK_DIV_CFG, 0);
 	wr(ipa_regs.base + IPA_QTIME_TIMESTAMP_CFG, 0x180e8e);
@@ -2022,17 +2042,37 @@ ipa_hardware_init(void)
 	wr(ipa_regs.base + IPA_COMP_CFG, value | 1u << 7 | 1u << 8);
 	/* dynamic clock division: enter idle after 256, no constant non-idle */
 	wr(ipa_regs.base + IPA_IDLE_INDICATION_CFG, 256);
-	/* the resource groups: the sources' five types for group 0 alone; the destinations' data sectors 3 for group 0
-	 * and 25 for group 2 (DRB_IP), DPS DMARs 2 for group 0 */
-	for (unsigned n = 0; n < 5; n++) {
-		wr(ipa_regs.base + IPA_SRC_RSRC_GRP_01(n), RSRC(source[n], source[n], 0, 0));
+	if (v49) {
+		/* IPA 4.9 resource groups (UL_DL, DMA, UC_RX_Q / DRB_IP) */
+		wr(ipa_regs.base + IPA_SRC_RSRC_GRP_01(0), RSRC(1, 12, 1, 1));
+		wr(ipa_regs.base + IPA_SRC_RSRC_GRP_23(0), RSRC(1, 12, 0, 0));
+		wr(ipa_regs.base + IPA_SRC_RSRC_GRP_01(1), RSRC(20, 20, 2, 2));
+		wr(ipa_regs.base + IPA_SRC_RSRC_GRP_23(1), RSRC(3, 3, 0, 0));
+		wr(ipa_regs.base + IPA_SRC_RSRC_GRP_01(2), RSRC(38, 38, 4, 4));
+		wr(ipa_regs.base + IPA_SRC_RSRC_GRP_23(2), RSRC(8, 8, 0, 0));
+		wr(ipa_regs.base + IPA_SRC_RSRC_GRP_01(3), RSRC(0, 4, 0, 4));
+		wr(ipa_regs.base + IPA_SRC_RSRC_GRP_23(3), RSRC(0, 4, 0, 0));
+		wr(ipa_regs.base + IPA_SRC_RSRC_GRP_01(4), RSRC(30, 30, 8, 8));
+		wr(ipa_regs.base + IPA_SRC_RSRC_GRP_23(4), RSRC(8, 8, 0, 0));
+		wr(ipa_regs.base + IPA_DST_RSRC_GRP_01(0), RSRC(9, 9, 1, 1));
+		wr(ipa_regs.base + IPA_DST_RSRC_GRP_23(0), RSRC(1, 1, 39, 39));
+		wr(ipa_regs.base + IPA_DST_RSRC_GRP_01(1), RSRC(2, 3, 1, 2));
+		wr(ipa_regs.base + IPA_DST_RSRC_GRP_23(1), RSRC(0, 2, 0, 0));
+		/* default route: def_pipe 11, def_hdr_table 1, frag_def_pipe 11, retain_hdr 1 */
+		wr(ipa_regs.base + IPA_ROUTE, 0x1160056);
+	} else {
+		/* the resource groups: the sources' five types for group 0 alone; the destinations' data sectors 3 for group 0
+		 * and 25 for group 2 (DRB_IP), DPS DMARs 2 for group 0 */
+		for (unsigned n = 0; n < 5; n++) {
+			wr(ipa_regs.base + IPA_SRC_RSRC_GRP_01(n), RSRC(source[n], source[n], 0, 0));
+		}
+		wr(ipa_regs.base + IPA_DST_RSRC_GRP_01(0), RSRC(3, 3, 0, 0));
+		wr(ipa_regs.base + IPA_DST_RSRC_GRP_23(0), RSRC(25, 25, 0, 0));
+		wr(ipa_regs.base + IPA_DST_RSRC_GRP_01(1), RSRC(2, 2, 0, 0));
+		wr(ipa_regs.base + IPA_DST_RSRC_GRP_23(1), 0);
+		/* the default route as Android's: not disabled, default pipe 9, header table 1, fragments to pipe 9, header retained */
+		wr(ipa_regs.base + IPA_ROUTE, 0x1120052);
 	}
-	wr(ipa_regs.base + IPA_DST_RSRC_GRP_01(0), RSRC(3, 3, 0, 0));
-	wr(ipa_regs.base + IPA_DST_RSRC_GRP_23(0), RSRC(25, 25, 0, 0));
-	wr(ipa_regs.base + IPA_DST_RSRC_GRP_01(1), RSRC(2, 2, 0, 0));
-	wr(ipa_regs.base + IPA_DST_RSRC_GRP_23(1), 0);
-	/* the default route as Android's: not disabled, default pipe 9, header table 1, fragments to pipe 9, header retained */
-	wr(ipa_regs.base + IPA_ROUTE, 0x1120052);
 	settle();
 	printf("mpss: ipa: the hardware set up as Android's driver does before the modem: QSB %#x %#x, COMP_CFG %#x, idle %#x, route %#x, "
 	    "source group 0 %u/%u/%u/%u/%u, destination sectors %#x %#x\n", rd(ipa_regs.base + IPA_QSB_MAX_WRITES),
@@ -2135,12 +2175,18 @@ static bool
 ipa_space_on(void)
 {
 	bool used[256] = { false };
-	uint32_t scr0, idr0, idr1, matches, contexts, sees = 1u << 31 | ipa_stream, sees_uc = 1u << 31 | ipa_stream_uc;
+	uint32_t scr0, idr0, idr1, matches, contexts, sees, sees_uc;
 	uint64_t *root, *ddr, *soc, ttbr;
 
 	if (ipa_space.on) {
 		return true;
 	}
+	if (hakios_board_has(HAKIOS_HAS_MODEM_SM8350) && ipa_stream == IPA_STREAM_DEFAULT) {
+		ipa_stream = 0x5c0u;
+		ipa_stream_uc = 0x5c2u;
+	}
+	sees = 1u << 31 | ipa_stream;
+	sees_uc = 1u << 31 | ipa_stream_uc;
 	lck_mtx_lock(&hakios_smmu_lock);
 	need(&apps_smmu);
 	scr0 = rd(apps_smmu.base + SMMU_SCR0);
@@ -2202,9 +2248,9 @@ ipa_space_on(void)
 	}
 	soc[(ipa_imem >> 21) & 0x1ff] = ipa_imem | IPA_BLOCK_DEVICE;
 	root[ipa_space_ddr >> 30] = kvtophys((vm_offset_t)ddr) | IPA_TABLE;
-	/* the rest of DDR (the phone has 6 or 8 GB from 0x80000000), as 1 GB blocks of the root: the data path's rings and
+	/* the rest of DDR (up to 12 GB+ from 0x80000000), as 1 GB blocks of the root: the data path's rings and
 	 * buffers (board/ipa.c) are wherever the kernel's memory is */
-	for (unsigned g = (ipa_space_ddr >> 30) + 1; g < (ipa_space_ddr >> 30) + 8; g++) {
+	for (unsigned g = (ipa_space_ddr >> 30) + 1; g < (ipa_space_ddr >> 30) + 14; g++) {
 		root[g] = ((uint64_t)g << 30) | IPA_BLOCK;
 	}
 	root[ipa_imem >> 30] = kvtophys((vm_offset_t)soc) | IPA_TABLE;
@@ -2292,9 +2338,13 @@ ipa_firmware_load(void)
 	uint32_t count, loaded = 0, highest = 0, size;
 	int32_t result;
 	bool ok = false, taken = false;         /* taken: TrustZone has taken the header, and is to be told to forget the image */
+	char fw[80], path[96];
 
+	if (hakios_board_has(HAKIOS_HAS_MODEM_SM8350)) {
+		ipa_fw_memory = 0x8b510000u;
+	}
 	PE_parse_boot_argn("modem_ipa_fw_at", &ipa_fw_memory, sizeof(ipa_fw_memory));
-	ipa_fw_size = ipa_fw_memory == 0x8b700000u ? 0x1a000u : 0xa000u;
+	ipa_fw_size = (ipa_fw_memory == 0x8b700000u || ipa_fw_memory == 0x8b500000u) ? 0x1a000u : 0xa000u;
 	announce("turn the IPA's clock on (RPMh), load the IPA's firmware (image 15) into its memory and have TrustZone start it, as "
 	    "Android does before the modem");
 	printf("mpss: %u: the IPA's image goes at %#x (%#x bytes allowed)\n", step, ipa_fw_memory, ipa_fw_size);
@@ -2307,10 +2357,8 @@ ipa_firmware_load(void)
 	}
 	{
 		/* the IPA's firmware file is SoC-specific (dt: qcom,firmware-name of qcom,ipa_fws; "yupik_ipa_fws"
-		 * on the first phone, something else on another SoC); soc_ipa_fw= overrides the name */
-		char fw[80], path[96];
-
-		strlcpy(fw, "yupik_ipa_fws", sizeof(fw));
+		 * on the first phone, "ipa_fws" on SM8350); soc_ipa_fw= overrides the name */
+		strlcpy(fw, hakios_board_has(HAKIOS_HAS_MODEM_SM8350) ? "ipa_fws" : "yupik_ipa_fws", sizeof(fw));
 		PE_parse_boot_argn("soc_ipa_fw", fw, sizeof(fw));
 		snprintf(path, sizeof(path), "image/%s.mdt", fw);
 		header = root_file(path, &header_size);
@@ -2321,7 +2369,7 @@ ipa_firmware_load(void)
 	}
 	count = header_size >= 52 ? header[44] | header[45] << 8 : 0;
 	if (count == 0 || memcmp(header, "\177ELF\1", 5) != 0 || count > 8 || 52 + 32 * count > header_size) {
-		printf("mpss: %u: yupik_ipa_fws.mdt is not such a header (%u segments)\n", step, count);
+		printf("mpss: %u: %s.mdt is not such a header (%u segments)\n", step, fw, count);
 		goto out;
 	}
 	/* (the image is relocatable, bit 27 of the flags: its addresses count from the lowest, which goes at the region's start) */
@@ -2345,7 +2393,7 @@ ipa_firmware_load(void)
 		}
 	}
 	for (uint32_t i = 0; i < count; i++) {
-		char name[48];
+		char name[96];
 
 		if (segments[i].type != 1 || MDT_HASH(segments[i].flags) || segments[i].memory_size == 0) {
 			continue;
@@ -2356,7 +2404,7 @@ ipa_firmware_load(void)
 			goto out;
 		}
 		if (segments[i].file_size != 0) {
-			snprintf(name, sizeof(name), "image/yupik_ipa_fws.b%02u", i);
+			snprintf(name, sizeof(name), "image/%s.b%02u", fw, i);
 			segment_file[i] = root_file(name, &segment_size[i]);
 			if (segment_file[i] == NULL || segment_size[i] != segments[i].file_size) {
 				printf("mpss: %u: fw/%s: %s\n", step, name, segment_file[i] == NULL ? "not there" : "not the size the header says");
@@ -3829,14 +3877,16 @@ link_stop(void)
 #define VMID_NAV                0x2b            /* the modem's navigation side; dt: qcom,vm-nav-path of qcom,rmtfs_sharedmem@0 */
 #define VM_PERM_RW              6
 
+#define RMTFS_FILE_COUNT        6
+
 static struct {
 	const char *path, *partition;
 	uint8_t *data;
 	uint64_t size;
 	bool open;
-} rmtfs_files[4] = {
+} rmtfs_files[RMTFS_FILE_COUNT] = {
 	{ "/boot/modem_fs1", "modemst1" }, { "/boot/modem_fs2", "modemst2" }, { "/boot/modem_fsc", "fsc" },
-	{ "/boot/modem_fsg", "fsg" },
+	{ "/boot/modem_fsg", "fsg" }, { "/oem/nvbk/static", "oplusstanvbk_a" }, { "/oem/nvbk/dynamic", "oplusdycnvbk" },
 };
 static struct hakios_qrtr_port *rmtfs_port;
 static vm_offset_t rmtfs_buffer;                /* the buffer, as this kernel sees it; 0: none yet */
@@ -3849,7 +3899,7 @@ rmtfs_load(void)
 {
 	unsigned loaded = 0;
 
-	for (unsigned f = 0; f < 4; f++) {
+	for (unsigned f = 0; f < RMTFS_FILE_COUNT; f++) {
 		uint64_t size = 0;
 		int error = hakios_ufs_read_partition(rmtfs_files[f].partition, 0, NULL, 0, &size);
 
@@ -4028,7 +4078,7 @@ rmtfs_receive(__unused void *context, uint32_t node, uint32_t port, const void *
 	const uint8_t *m = data, *value;
 	uint8_t answer[64], *tlv;
 	uint16_t message, size = 0, result = 0, error = 0, extra = 0;
-	unsigned file = 4;
+	unsigned file = RMTFS_FILE_COUNT;
 
 	if (length < 7 || m[0] != QMI_REQUEST) {
 		return;
@@ -4046,12 +4096,12 @@ rmtfs_receive(__unused void *context, uint32_t node, uint32_t port, const void *
 	case RMTFS_OPEN:
 		/* (the path: the TLV's value is the string itself, with no length in front -- the modem sends it so) */
 		value = qmi_tlv(m, length, 1, &size);
-		for (unsigned f = 0; value != NULL && f < 4; f++) {
+		for (unsigned f = 0; value != NULL && f < RMTFS_FILE_COUNT; f++) {
 			if (size == strlen(rmtfs_files[f].path) && memcmp(value, rmtfs_files[f].path, size) == 0) {
 				file = f;
 			}
 		}
-		if (file == 4 || rmtfs_files[file].data == NULL) {
+		if (file == RMTFS_FILE_COUNT || rmtfs_files[file].data == NULL) {
 			char path[65];
 
 			printf("mpss: rmtfs: the modem opens \"%s\": NOT HERE\n", printable(path, sizeof(path), value != NULL ? (const void *)value : "",
@@ -4072,8 +4122,8 @@ rmtfs_receive(__unused void *context, uint32_t node, uint32_t port, const void *
 		break;
 	case RMTFS_CLOSE:
 		value = qmi_tlv(m, length, 1, &size);
-		file = value != NULL && size == 4 && le32(value) >= 1 && le32(value) <= 4 ? le32(value) - 1 : 4;
-		if (file < 4) {
+		file = value != NULL && size == 4 && le32(value) >= 1 && le32(value) <= RMTFS_FILE_COUNT ? le32(value) - 1 : RMTFS_FILE_COUNT;
+		if (file < RMTFS_FILE_COUNT) {
 			rmtfs_files[file].open = false;
 			printf("mpss: rmtfs: the modem closes %s\n", rmtfs_files[file].path);
 		}
@@ -4105,8 +4155,8 @@ rmtfs_receive(__unused void *context, uint32_t node, uint32_t port, const void *
 
 		value = qmi_tlv(m, length, 1, &size);
 		entries = qmi_tlv(m, length, 3, &entries_size);
-		file = value != NULL && size == 4 && le32(value) >= 1 && le32(value) <= 4 ? le32(value) - 1 : 4;
-		if (file == 4 || !rmtfs_files[file].open || direction == NULL || direction_size != 1 || entries == NULL || entries_size < 1 ||
+		file = value != NULL && size == 4 && le32(value) >= 1 && le32(value) <= RMTFS_FILE_COUNT ? le32(value) - 1 : RMTFS_FILE_COUNT;
+		if (file == RMTFS_FILE_COUNT || !rmtfs_files[file].open || direction == NULL || direction_size != 1 || entries == NULL || entries_size < 1 ||
 		    entries_size != 1 + 12 * entries[0] || rmtfs_window == NULL) {
 			result = QMI_RESULT_FAILURE;
 			error = QMI_ERR_MALFORMED;
@@ -4307,7 +4357,7 @@ rmtfs_stop(void)
 	}
 	ipa_qmi_stop();
 	tftp_stop_all();
-	for (unsigned f = 0; f < 4; f++) {
+	for (unsigned f = 0; f < RMTFS_FILE_COUNT; f++) {
 		rmtfs_files[f].open = false;
 	}
 }
@@ -5236,6 +5286,7 @@ ipa_init_driver(void)
 	uint32_t routes = 8;                    /* the route tables' entries the modem may use: indices 0..7 of 15 (Android's driver:
 	                                         * v4_modem_rt_index_hi 7; its log "num_indices 7"); modem_ipa_routes=N */
 	const uint32_t o = ipa_mem_offset;
+	const bool v49 = hakios_board_has(HAKIOS_HAS_MODEM_SM8350);
 
 	PE_parse_boot_argn("modem_ipa_routes", &routes, sizeof(routes));
 
@@ -5251,8 +5302,8 @@ ipa_init_driver(void)
 	at += qmi_put_pair(packet + at, 0x13, o + 0x0608, routes - 1);          /* IPv6 routes */
 	at += qmi_put_u32(packet + at, 0x14, o + 0x0308);                       /* IPv4 filters */
 	at += qmi_put_u32(packet + at, 0x15, o + 0x0408);                       /* IPv6 filters */
-	at += qmi_put_pair(packet + at, 0x16, o + 0x27d8, 0x800);               /* the modem's own region (Android: modem_ofst 0x27d8, 0x800) */
-	at += qmi_put_u32(packet + at, 0x17, 16);                               /* our endpoint for its control messages (AP_MODEM_RX) */
+	at += qmi_put_pair(packet + at, 0x16, o + (v49 ? 0x2fe8 : 0x27d8), 0x800); /* the modem's own region */
+	at += qmi_put_u32(packet + at, 0x17, v49 ? 20 : 16);                    /* our endpoint for its control messages (AP_MODEM_RX) */
 	{
 		/*
 		 * TLV 0x18 is "is_ssr_bootup" to Android's driver (skip_uc_load to Linux's): whether the modem is
@@ -5270,14 +5321,14 @@ ipa_init_driver(void)
 			packet[at++] = 1;
 		}
 	}
-	at += qmi_put_pair(packet + at, 0x19, o + 0x0ad0, o + 0x0ad0 + 0x0ac0 - 1); /* the modem's processing contexts (Android: 0xad0, 0xac0) */
+	at += qmi_put_pair(packet + at, 0x19, o + 0x0ad0, o + 0x0ad0 + (v49 ? 0x0b20 : 0x0ac0) - 1); /* the modem's processing contexts */
 	at += qmi_put_pair(packet + at, 0x1b, o + 0x0488, routes - 1);          /* hashed IPv4 routes */
 	at += qmi_put_pair(packet + at, 0x1c, o + 0x0588, routes - 1);          /* hashed IPv6 routes */
 	at += qmi_put_u32(packet + at, 0x1d, o + 0x0288);                       /* hashed IPv4 filters */
 	at += qmi_put_u32(packet + at, 0x1e, o + 0x0388);                       /* hashed IPv6 filters */
-	at += qmi_put_u32(packet + at, 0x1f, o + 0x1d00);                       /* the modem's quota statistics (Android: stats_quota_q6 0x1d00, 0x30) */
+	at += qmi_put_u32(packet + at, 0x1f, o + (v49 ? 0x2510 : 0x1d00));      /* the modem's quota statistics */
 	at += qmi_put_u32(packet + at, 0x20, 0x30);
-	at += qmi_put_u32(packet + at, 0x21, o + 0x27b0);                       /* drop statistics (Android: stats_drop 0x27b0, 0x20) */
+	at += qmi_put_u32(packet + at, 0x21, o + (v49 ? 0x2fc0 : 0x27b0));      /* drop statistics */
 	at += qmi_put_u32(packet + at, 0x22, 0x20);
 	packet[5] = (uint8_t)(at - 7);
 	packet[6] = (uint8_t)((at - 7) >> 8);

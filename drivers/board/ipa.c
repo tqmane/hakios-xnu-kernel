@@ -44,6 +44,7 @@
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>  /* xnu-12377: the KMA flags and kmem_alloc moved to the internal header */
 #include <sys/board/ipa.h>
+#include "board.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern uint64_t kvtophys(vm_offset_t va);
@@ -839,6 +840,20 @@ hakios_ipa_data_setup(void)
 
 	if (ready) {
 		return true;
+	}
+	if (hakios_board_has(HAKIOS_HAS_MODEM_SM8350)) {
+		command.id = 6;
+		command.endpoint = 7;
+		command.tlv = 20;
+		lan_rx.id = 7;
+		lan_rx.endpoint = 11;
+		lan_rx.tlv = 9;
+		modem_tx.id = 2;
+		modem_tx.endpoint = 2;
+		modem_tx.tlv = 16;
+		modem_rx.id = 12;
+		modem_rx.endpoint = 20;
+		modem_rx.tlv = 9;
 	}
 	{
 		uint32_t off = 0;
