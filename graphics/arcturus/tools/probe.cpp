@@ -3623,7 +3623,7 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                // the refusal: a depth test with no depth attachment
+                // Metal/Vulkan treat a depth test on a pass with no depth attachment as a no-op (render.cpp, VectorKit/Maps)
                 RenderPass rp;
                 rp.color0 = t.get();
                 Draw d = drawOf(0, 3);
@@ -3632,8 +3632,13 @@ int main(int argc, char** argv) {
                 vsb.buffers = {Binding{nearBuf.get(), 0}};
                 auto cb = queue->commandBuffer();
                 bool accepted = cb->draw(depthProg, rp, d, vsb, Bindings{});
-                report(!accepted && cb->error().find("with no depth attachment") != std::string::npos,
-                       "control, a depth test with no depth attachment: " + (accepted ? std::string("ACCEPTED") : "refused: " + cb->error()));
+                if (accepted) {
+                    cb->commit();
+                    cb->waitUntilCompleted();
+                }
+                report(accepted && completed(*cb),
+                       "control, a depth test with no depth attachment (accepted as no-op): " +
+                           (accepted ? std::string("accepted") + status(*cb, gpu) : "refused: " + cb->error()));
             }
         }
         // 9n. indexed and instanced draws. (a) tri_attr's four corners as a TRISTRIP of 16-bit indices 0, 1, 2, 0xffff, 1,
