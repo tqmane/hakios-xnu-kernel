@@ -1306,14 +1306,6 @@ step_firmware(void)
 	printf("mpss: %u: the image is whole (%s): a header of %llu bytes (%u of hashes), %u segments, %llu bytes of files, %#x "
 	    "bytes of the DSP's %#x from %#x\n", step, image.header_ours != 0 ? "from /fw on the root" : "from the small image", size, hashes,
 	    image.segments, files, image.size, mpss_memory_size, mpss_memory);
-	announce("read the modem's four file systems from the phone's storage into memory of ours (rmtfs below)");
-	{
-		unsigned loaded = rmtfs_load();
-
-		printf("mpss: %u: %u of the modem's 4 file systems are here%s\n", step, loaded, loaded == 4 ? "" :
-		    ": WITHOUT THEM ALL THE MODEM OFFERS NO SERVICES BUT ITS OWN (DMS, NAS... stay away)");
-		servreg_load();
-	}
 	return true;
 fail:
 	image_forget();
@@ -1691,6 +1683,14 @@ step_image(void)
 	ml_io_unmap((vm_offset_t)dsp_memory, image.size);
 	image_written = wrong == 0;
 	image_forget();                         /* (it is in the modem's memory now: what was read of the root, given back) */
+	if (image_written) {
+		announce("read the modem's file systems from the phone's storage into memory of ours (rmtfs below)");
+		unsigned loaded = rmtfs_load();
+
+		printf("mpss: %u: %u of the modem's file systems are here%s\n", step, loaded, loaded >= 4 ? "" :
+		    ": WITHOUT THEM ALL THE MODEM OFFERS NO SERVICES BUT ITS OWN (DMS, NAS... stay away)");
+		servreg_load();
+	}
 	return image_written;
 }
 
@@ -7168,6 +7168,14 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 		sleep_ms(200);
 	}
 	wait_for_image();
+	{
+		uint32_t delay = 5;
+
+		PE_parse_boot_argn("modem_delay", &delay, sizeof(delay));
+		for (uint32_t s = 0; s < delay; s++) {
+			sleep_ms(1000);
+		}
+	}
 	run_steps();
 	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
 		services += qrtr_servers[i].there;
