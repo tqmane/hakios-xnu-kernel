@@ -1008,7 +1008,26 @@ step_firmware(void)
 		highest = segment.paddr + segment.memory_size > highest ? segment.paddr + segment.memory_size : highest;
 		image.segments++;
 	}
-	if (image.segments == 0 || lowest != ADSP_MEMORY || !mdt_header_whole(header, count, size, &hashes)) {
+	bool header_whole = mdt_header_whole(header, count, size, &hashes);
+	if (!header_whole) {
+		/* Split .mdt on SM8350 keeps the unsplit ELF's page-aligned p_offset (0x1000) for the hash segment
+		 * while packing the hashes directly after the program header table (52 + 32 * count + hashes == size). */
+		uint32_t seen = 0;
+		struct elf_segment hash_seg = { 0 };
+		for (uint32_t i = 0; i < count; i++) {
+			mdt_segment(header, i, &segment);
+			if (MDT_HASH(segment.flags)) {
+				hash_seg = segment;
+				seen++;
+			}
+		}
+		if (seen == 1 && hash_seg.file_size != 0 && hash_seg.offset == 0x1000 &&
+		    MDT_ELF_HEADER + (uint64_t)MDT_SEGMENT * count + hash_seg.file_size == size) {
+			hashes = hash_seg.file_size;
+			header_whole = true;
+		}
+	}
+	if (image.segments == 0 || lowest != ADSP_MEMORY || !header_whole) {
 		printf("adsp: %u: not what TrustZone takes: %u segments to load, the lowest at %#x; the header file has %llu bytes, "
 		    "the header %u and the hashes %u\n", step, image.segments, lowest, size, 52 + 32 * count, hashes);
 		goto fail;
