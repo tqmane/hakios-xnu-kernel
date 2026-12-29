@@ -478,6 +478,7 @@ static struct hakios_qrtr_port qrtr_ports[8];
 static uint32_t qrtr_next_port = 0x4000u;
 static uint32_t qrtr_peer;
 static uint32_t qrtr_hellos;
+static uint32_t qrtr_tx_logged, qrtr_rx_logged;
 
 static uint32_t bt_active;
 static uint32_t target_step;
@@ -806,6 +807,9 @@ teardown(const char *why)
 	if (mhi_started && bar0_base != 0) {
 		uint32_t ctrl;
 
+		if (mhi_chdboff != 0u) {
+			mhi_ring_db(mhi_chdboff + 8u * MHI_DEV_WAKE_DB, 0ULL);
+		}
 		wr(bar0_base + MHI_MHICTRL, 1u << 1); /* MHI RESET */
 		for (unsigned ms = 0; ms < 50; ms++) {
 			ctrl = rd(bar0_base + MHI_MHICTRL);
@@ -1739,8 +1743,9 @@ step8_mhi_boot_amss(void)
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
 
-	/* Transition MHI to M0. */
+	/* Transition MHI to M0 and assert DEV_WAKE so the device stays awake in M0. */
 	wr(bar0_base + MHI_MHICTRL, (rd(bar0_base + MHI_MHICTRL) & ~0xff02u) | (MHI_STATE_M0 << 8));
+	mhi_ring_db(mhi_chdboff + 8u * MHI_DEV_WAKE_DB, 1ULL);
 
 	/* 6. Wait for EE == SBL (1). */
 	for (unsigned ms = 0; ms < 5000u; ms += 10u) {
@@ -1810,7 +1815,8 @@ step8_mhi_boot_amss(void)
 		tell("step 8: did not reach AMSS (EE=%#x)\n", ee);
 		return false;
 	}
-	tell("step 8: AMSS MISSION MODE REACHED; done\n");
+	mhi_ring_db(mhi_chdboff + 8u * MHI_DEV_WAKE_DB, 1ULL);
+	tell("step 8: AMSS MISSION MODE REACHED (DEV_WAKE=1); done\n");
 	mhi_amss_up = true;
 	return true;
 }
@@ -2064,6 +2070,17 @@ pcie_qrtr_handle_rx(const uint8_t *data, uint32_t length)
 		}
 	}
 	lck_mtx_unlock(&qrtr_lock);
+	if (h.type == QRTR_DATA && qrtr_rx_logged < 32u && h.size >= 7u) {
+		const uint8_t *q = data + at;
+		uint16_t txn, msg_id, msg_len;
+
+		memcpy(&txn, q + 1u, 2u);
+		memcpy(&msg_id, q + 3u, 2u);
+		memcpy(&msg_len, q + 5u, 2u);
+		tell("qrtr: rx #%u %u:%u->port=%u len=%u qmi(type=%u txn=%u msg=%#x mlen=%u) cb=%d\n",
+		    ++qrtr_rx_logged, h.from_node, h.from_port, h.to_port, h.size,
+		    q[0], txn, msg_id, msg_len, rx_cb != NULL);
+	}
 	if (rx_cb != NULL) {
 		lck_mtx_lock(&qrtr_calling);
 		rx_cb(rx_ctx, h.from_node, h.from_port, data + at, h.size);
@@ -2137,7 +2154,7 @@ pcie_qrtr_thread(__unused void *param, __unused wait_result_t result)
 
 	qrtr_thread_is = current_thread();
 	while (qrtr_thread_wanted && !stopping) {
-		drain_er(0, false, NULL, NULL, NULL, NULL, NULL);
+		drain_er(0, true, NULL, NULL, NULL, NULL, NULL);
 		for (unsigned burst = 0; burst < 32u; burst++) {
 			uint32_t t_ch = 0xffu, t_len = 0u;
 			uint64_t t_ptr = 0u;
@@ -2201,6 +2218,17 @@ pcie_qrtr_send(struct hakios_qrtr_port *port, uint32_t node, uint32_t to, const 
 {
 	if (port == NULL || port->number == 0u || length > HAKIOS_QRTR_MAX) {
 		return EINVAL;
+	}
+	if (qrtr_tx_logged < 32u && length >= 7u) {
+		const uint8_t *q = (const uint8_t *)data;
+		uint16_t txn, msg_id, msg_len;
+
+		memcpy(&txn, q + 1u, 2u);
+		memcpy(&msg_id, q + 3u, 2u);
+		memcpy(&msg_len, q + 5u, 2u);
+		tell("qrtr: tx #%u port=%u->%u:%u len=%zu qmi(type=%u txn=%u msg=%#x mlen=%u)\n",
+		    ++qrtr_tx_logged, port->number, node, to, length,
+		    q[0], txn, msg_id, msg_len);
 	}
 	return pcie_qrtr_out_packet(QRTR_DATA, port->number, node, to, data, (uint32_t)length);
 }
@@ -2589,6 +2617,8 @@ step9_start_ipcr_and_probe(bool do_qmi_probe)
 	qrtr_hellos = 0u;
 	ch20_tx_posted = 0u;
 	ch20_tx_done = 0u;
+	qrtr_tx_logged = 0u;
+	qrtr_rx_logged = 0u;
 
 	drain_er(0, true, NULL, NULL, NULL, NULL, NULL);
 	if (!mhi_start_channel(20u, MHI_CH_TYPE_OUTBOUND, OFF_CH20_RING, WIFI_IPCR_RING_ELS)) {
@@ -2665,10 +2695,11 @@ step9_start_ipcr_and_probe(bool do_qmi_probe)
 	if (do_qmi_probe) {
 		struct hakios_qrtr_port *port = pcie_qrtr_open(probe_qmi_rx, NULL, NULL);
 		static const uint8_t ind_tlvs[] = {
-			0x10u, 0x01u, 0x00u, 0x01u, /* fw_ready_enable */
-			0x13u, 0x01u, 0x00u, 0x01u, /* request_mem_enable */
-			0x14u, 0x01u, 0x00u, 0x01u, /* fw_mem_ready_enable */
-			0x15u, 0x01u, 0x00u, 0x01u, /* fw_init_done_enable */
+			0x10u, 0x01u, 0x00u, 0x01u,                         /* fw_ready_enable */
+			0x15u, 0x04u, 0x00u, 0x4cu, 0x45u, 0x4eu, 0x4bu,    /* client_id = 0x4b4e454c */
+			0x16u, 0x01u, 0x00u, 0x01u,                         /* request_mem_enable */
+			0x17u, 0x01u, 0x00u, 0x01u,                         /* fw_mem_ready_enable */
+			0x18u, 0x01u, 0x00u, 0x01u,                         /* fw_init_done_enable */
 		};
 		static const uint8_t hcap_tlvs[] = {
 			0x10u, 0x04u, 0x00u, 0x01u, 0x00u, 0x00u, 0x00u, /* num_clients = 1 */
@@ -2709,6 +2740,13 @@ step10_ath11k(void)
 	tell("step 10: starting ath11k PCIe (hakios_lx_start)\n");
 	ath11k_running = true;
 	err = hakios_lx_start();
+	{
+		vm_offset_t bhi = bar0_base + mhi_bhioff;
+
+		tell("step 10: post-lx EE=%#x MHISTATUS=%#x MHICTRL=%#x ERR=%#x ch20(posted=%u done=%u)\n",
+		    rd(bhi + BHI_EXECENV), rd(bar0_base + MHI_MHISTATUS), rd(bar0_base + MHI_MHICTRL),
+		    rd(bhi + BHI_ERRCODE), ch20_tx_posted, __sync_fetch_and_add(&ch20_tx_done, 0u));
+	}
 	smmu_check_fault("step10");
 	tell("step 10: hakios_lx_start() returned %d\n", err);
 	return err == 0;
