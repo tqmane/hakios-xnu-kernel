@@ -449,7 +449,7 @@ static uint64_t fw_size;
 static bool fw_owned;
 static uint32_t er_rp_idx[3];
 static uint32_t cmd_wp_idx, ch20_wp_idx, ch21_wp_idx;
-static uint32_t ch20_tx_slot;
+static uint32_t ch20_tx_posted;
 static volatile uint32_t ch20_tx_done;
 static volatile bool mhi_amss_up, ipcr_open, ath11k_running;
 static volatile bool qrtr_thread_wanted, qrtr_thread_running;
@@ -1822,23 +1822,54 @@ pcie_mhi_ipcr_send(const void *data, uint32_t len)
 {
 	struct mhi_chan_ctxt *ch_ctxt = (struct mhi_chan_ctxt *)pool_va(OFF_CHAN_CTXT);
 	struct mhi_tre *ch20 = (struct mhi_tre *)pool_va(OFF_CH20_RING);
-	uint32_t slot, before, off;
+	uint32_t slot, off, done;
 	uint8_t *tx_buf;
 	struct mhi_tre *tre;
-	bool done = false;
 
 	if (!ipcr_open || len == 0u || len > WIFI_IPCR_BUF_SIZE) {
 		return false;
 	}
 	lck_mtx_lock(&qrtr_tx_lock);
-	slot = ch20_tx_slot;
-	ch20_tx_slot = (ch20_tx_slot + 1u) % WIFI_IPCR_BUFS;
+	done = __sync_fetch_and_add(&ch20_tx_done, 0u);
+	if ((uint32_t)(ch20_tx_posted - done) >= WIFI_IPCR_BUFS) {
+		if (current_thread() == qrtr_thread_is) {
+			uint32_t posted = ch20_tx_posted;
+
+			lck_mtx_unlock(&qrtr_tx_lock);
+			tell("qrtr: ch20 tx ring full on rx thread (len=%u posted=%u done=%u)\n",
+			    len, posted, done);
+			return false;
+		}
+		for (unsigned ms = 0; ms < 500u && !stopping; ms++) {
+			lck_mtx_unlock(&qrtr_tx_lock);
+			sleep_ms(1);
+			lck_mtx_lock(&qrtr_tx_lock);
+			if (!ipcr_open || stopping) {
+				lck_mtx_unlock(&qrtr_tx_lock);
+				return false;
+			}
+			done = __sync_fetch_and_add(&ch20_tx_done, 0u);
+			if ((uint32_t)(ch20_tx_posted - done) < WIFI_IPCR_BUFS) {
+				break;
+			}
+		}
+		done = __sync_fetch_and_add(&ch20_tx_done, 0u);
+		if ((uint32_t)(ch20_tx_posted - done) >= WIFI_IPCR_BUFS) {
+			uint32_t posted = ch20_tx_posted;
+
+			lck_mtx_unlock(&qrtr_tx_lock);
+			tell("qrtr: ch20 tx timeout (len=%u posted=%u done=%u)\n",
+			    len, posted, done);
+			return false;
+		}
+	}
+
+	slot = ch20_tx_posted % WIFI_IPCR_BUFS;
 	off = OFF_CH20_TX_BUF + slot * WIFI_IPCR_BUF_SIZE;
 	tx_buf = (uint8_t *)pool_va(off);
 	memcpy(tx_buf, data, len);
 	FlushPoC_DcacheRegion((vm_offset_t)tx_buf, len);
 
-	before = ch20_tx_done;
 	tre = &ch20[ch20_wp_idx];
 	tre->ptr = WIFI_IOVA_BASE + off;
 	tre->dword[0] = len;
@@ -1849,20 +1880,10 @@ pcie_mhi_ipcr_send(const void *data, uint32_t len)
 	ch_ctxt[20].wp = ch_ctxt[20].rbase + (uint64_t)ch20_wp_idx * sizeof(struct mhi_tre);
 	FlushPoC_DcacheRegion((vm_offset_t)&ch_ctxt[20], sizeof(struct mhi_chan_ctxt));
 	__asm__ volatile ("dsb sy" ::: "memory");
+	ch20_tx_posted++;
 	mhi_ring_db(mhi_chdboff + 8u * 20u, ch_ctxt[20].wp);
-
-	for (unsigned ms = 0; ms < 500u && !stopping; ms++) {
-		if (ch20_tx_done != before) {
-			done = true;
-			break;
-		}
-		sleep_ms(1);
-	}
 	lck_mtx_unlock(&qrtr_tx_lock);
-	if (!done) {
-		tell("qrtr: ch20 tx timeout (len=%u)\n", len);
-	}
-	return done;
+	return true;
 }
 
 static int
@@ -2125,7 +2146,7 @@ pcie_qrtr_thread(__unused void *param, __unused wait_result_t result)
 				break;
 			}
 			if (t_ch == 20u) {
-				ch20_tx_done++;
+				__sync_add_and_fetch(&ch20_tx_done, 1u);
 			} else if (t_ch == 21u && t_ptr >= ring_base && t_ptr < ring_end) {
 				uint32_t idx = (uint32_t)((t_ptr - ring_base) / sizeof(struct mhi_tre));
 				uint64_t buf_iova;
@@ -2376,6 +2397,7 @@ probe_qmi_rx(__unused void *ctx, __unused uint32_t node, __unused uint32_t port,
 
 		memcpy(probe_mem_ind_buf, b, cp);
 		probe_mem_ind_len = cp;
+		__asm__ volatile ("dmb ish" ::: "memory");
 		probe_got_mem_ind = true;
 		tell("qmi-probe: got IND msg=%#x len=%u (REQUEST_MEM_IND!)\n", msg_id, msg_len);
 	} else if (flags == QMI_CTL_RESP) {
@@ -2383,6 +2405,7 @@ probe_qmi_rx(__unused void *ctx, __unused uint32_t node, __unused uint32_t port,
 
 		memcpy(probe_rx_buf, b, cp);
 		probe_got_len = cp;
+		__asm__ volatile ("dmb ish" ::: "memory");
 		probe_got_msg = msg_id;
 	} else {
 		tell("qmi-probe: rx flags=%u msg=%#x len=%u\n", flags, msg_id, msg_len);
@@ -2564,7 +2587,7 @@ step9_start_ipcr_and_probe(bool do_qmi_probe)
 	bzero(qrtr_ports, sizeof(qrtr_ports));
 	qrtr_peer = 0u;
 	qrtr_hellos = 0u;
-	ch20_tx_slot = 0u;
+	ch20_tx_posted = 0u;
 	ch20_tx_done = 0u;
 
 	drain_er(0, true, NULL, NULL, NULL, NULL, NULL);
