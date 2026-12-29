@@ -3892,9 +3892,14 @@ static bool(*const steps[])(void) = {
  * Where a run ends in order while the DSP runs (the run's time is up, the host asks for its
  * end), and when the steps are over: the DSP is stopped (dsp_shutdown()).
  */
+extern void hakios_pcie_qca6490_init(void);
+extern void hakios_pcie_qca6490_stop(void);
+extern void hakios_pcie_qca6490_quiesce(void);
+
 void
 hakios_wifi_stop(void)
 {
+	hakios_pcie_qca6490_stop();
 	/*
 	 * (a radio that is still on its way up is told to go no further, and the step it is in is let end first: within
 	 * seconds -- the driver's start, which waits up to a minute for a calibration, looks at `ending` while it waits.
@@ -3939,6 +3944,7 @@ hakios_wifi_stop(void)
 void
 hakios_wifi_quiesce(void)
 {
+	hakios_pcie_qca6490_quiesce();
 	hakios_apple80211_summary();           /* (also when the run is ended from the phone: five fingers) */
 	if (!dsp_started && !dirty) {
 		/* (with wifi=1 the radio is shown its memory before the DSP is started: a run that ends before that, or whose
@@ -4083,9 +4089,14 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 void
 hakios_wifi_init(void)
 {
-	uint32_t on = 0, back = 0, done = 0;
+	uint32_t on = 0, back = 0, done = 0, pcie_step = 0;
 	uint64_t size = 0;
 	thread_t thread;
+
+	if (PE_parse_boot_argn("wifi_pcie", &pcie_step, sizeof(pcie_step)) && pcie_step > 0) {
+		hakios_pcie_qca6490_init();
+		return;
+	}
 
 	PE_parse_boot_argn("wifi_step", &last_step, sizeof(last_step));
 	if (last_step == 0 && (!PE_parse_boot_argn("wifi", &on, sizeof(on)) || on == 0)) {
