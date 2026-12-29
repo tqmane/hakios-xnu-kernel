@@ -343,8 +343,8 @@ arcturus_engine_device* arcturus_engine_open(void) {
     arcturus_engine_device* d = deviceOn(std::move(t));
     if (!chipKnown(d->gpu->chipId())) {
         char text[160];
-        snprintf(text, sizeof(text), "the GPU's chip ID is %#x: the tables of this driver are the Adreno's of chip ID %#x (a6xx.hpp), another's would hang it",
-                 d->gpu->chipId(), a6xx::kChipId);
+        snprintf(text, sizeof(text), "the GPU's chip ID is %#x: the tables of this driver are %s (a6xx.hpp), another's would hang it",
+                 d->gpu->chipId(), a6xx::kChipName);
         failed(text);
         delete d;
         return nullptr;

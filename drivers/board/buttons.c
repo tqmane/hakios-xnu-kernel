@@ -420,9 +420,9 @@ pon_identify(void)
 		printf("buttons: ... a power-on block of subtype %#x, which has no keys this driver reads: left alone\n", subtype);
 		return false;
 	}
-	printf("buttons: ... a power-on block of %s: power in bit %u of its status, volume down in bit %u\n",
+	printf("buttons: ... a power-on block of %s: power in bit %u of its status, %s in bit %u\n",
 	    subtype == PON_SUBTYPE_GEN3_HLOS ? "generation 3" : "before generation 3", (unsigned)__builtin_ctz(pon_kpdpwr),
-	    (unsigned)__builtin_ctz(pon_resin));
+	    volume_down.name, (unsigned)__builtin_ctz(pon_resin));
 	return true;
 }
 
@@ -443,9 +443,9 @@ pon_inputs(void)
 		printf("buttons: %s: %s\n", pon.name, problem);
 		return;
 	}
-	printf("buttons: power-on block: status %#x (power %s, volume down %s); interrupts: edge %#x, high %#x, low %#x, "
+	printf("buttons: power-on block: status %#x (power %s, %s %s); interrupts: edge %#x, high %#x, low %#x, "
 	    "enabled %#x, latched %#x, pending %#x\n", r[0], (r[0] & pon_kpdpwr) ? "HELD" : "released",
-	    (r[0] & pon_resin) ? "HELD" : "released", r[REG_INT_SET_TYPE - REG_RT_STATUS], r[REG_INT_POLARITY_HIGH - REG_RT_STATUS],
+	    volume_down.name, (r[0] & pon_resin) ? "HELD" : "released", r[REG_INT_SET_TYPE - REG_RT_STATUS], r[REG_INT_POLARITY_HIGH - REG_RT_STATUS],
 	    r[REG_INT_POLARITY_LOW - REG_RT_STATUS], r[REG_INT_ENABLED - REG_RT_STATUS], more[0], more[1]);
 	power.usable = volume_down.usable = true;
 	power.last = r[0] & pon_kpdpwr;
@@ -472,14 +472,14 @@ pin_input(void)
 	}
 	mode = c[0] & 3;
 	pull = c[GPIO_REG_PULL - GPIO_REG_MODE] & 7;
-	printf("buttons: volume up's pin: mode %u (%s), supply %u, pull %u (%s), %s; registers 0x40.. = %02x %02x %02x %02x %02x %02x "
-	    "%02x %02x; level %s\n", mode, mode == 0 ? "input" : mode == 1 ? "output" : mode == 2 ? "input and output" : "analog",
+	printf("buttons: %s's pin: mode %u (%s), supply %u, pull %u (%s), %s; registers 0x40.. = %02x %02x %02x %02x %02x %02x "
+	    "%02x %02x; level %s\n", volume_up.name, mode, mode == 0 ? "input" : mode == 1 ? "output" : mode == 2 ? "input and output" : "analog",
 	    c[GPIO_REG_SUPPLY - GPIO_REG_MODE] & 7, pull, pull < 4 ? "up" : pull == 4 ? "down" : "none",
 	    (c[GPIO_REG_ENABLE - GPIO_REG_MODE] & 0x80) ? "enabled" : "DISABLED", c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
 	    (status & GPIO_LEVEL) ? "high (released)" : "LOW (held)");
 	if (mode != 0 || pull >= 4 || !(c[GPIO_REG_ENABLE - GPIO_REG_MODE] & 0x80)) {
-		printf("buttons: volume up's pin is not an enabled input with a pull-up. Making it one is a write to the PMIC, "
-		    "which this driver does not do: volume up is left alone\n");
+		printf("buttons: %s's pin is not an enabled input with a pull-up. Making it one is a write to the PMIC, "
+		    "which this driver does not do: %s is left alone\n", volume_up.name, volume_up.name);
 		return;
 	}
 	volume_up.usable = true;
@@ -489,9 +489,11 @@ pin_input(void)
 static void
 say_summary(void)
 {
-	printf("buttons: so far %u presses of power, %u of volume up, %u of volume down; now%s%s%s%s; %llu reads of the bus, "
-	    "%llu us each (the longest %llu), %llu failed\n", power.presses, volume_up.presses, volume_down.presses,
-	    power.down ? " power" : "", volume_up.down ? " volume-up" : "", volume_down.down ? " volume-down" : "",
+	printf("buttons: so far %u presses of power, %u of %s, %u of %s; now%s%s%s%s%s%s; %llu reads of the bus, "
+	    "%llu us each (the longest %llu), %llu failed\n", power.presses, volume_up.presses, volume_up.name,
+	    volume_down.presses, volume_down.name,
+	    power.down ? " power" : "", volume_up.down ? " " : "", volume_up.down ? volume_up.name : "",
+	    volume_down.down ? " " : "", volume_down.down ? volume_down.name : "",
 	    (power.down || volume_up.down || volume_down.down) ? " held" : " none held", bus.reads,
 	    bus.reads ? bus.total_ns / bus.reads / 1000 : 0, bus.longest_ns / 1000, bus.failed);
 }
@@ -541,9 +543,9 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 		goto out;
 	}
 	if (power.last || volume_down.last || volume_up.last) {
-		printf("buttons: a key reads as held before anything was watched:%s%s%s. It is not reported until it has been "
-		    "seen released\n", power.last ? " power" : "", volume_up.last ? " volume-up" : "",
-		    volume_down.last ? " volume-down" : "");
+		printf("buttons: a key reads as held before anything was watched:%s%s%s%s%s. It is not reported until it has been "
+		    "seen released\n", power.last ? " power" : "", volume_up.last ? " " : "", volume_up.last ? volume_up.name : "",
+		    volume_down.last ? " " : "", volume_down.last ? volume_down.name : "");
 	}
 	/* (a key that is released now is believed at once) */
 	power.live = power.usable && !power.last;
@@ -553,8 +555,9 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 		goto out;
 	}
 
-	printf("buttons: step 5: watching%s%s%s, every %u ms: power is the side button\n", power.usable ? " power" : "",
-	    volume_up.usable ? " volume-up" : "", volume_down.usable ? " volume-down" : "", POLL_MS);
+	printf("buttons: step 5: watching%s%s%s%s%s, every %u ms: power is the side button\n", power.usable ? " power" : "",
+	    volume_up.usable ? " " : "", volume_up.usable ? volume_up.name : "",
+	    volume_down.usable ? " " : "", volume_down.usable ? volume_down.name : "", POLL_MS);
 	for (unsigned tick = 1;; tick++) {
 		buttons_poll();
 		/* once early on as well: a short run is to say what the reads cost too */
@@ -615,6 +618,13 @@ hakios_buttons_init(void)
 	/* buttons_thread still checks the arbiter's version and that each peripheral is of the kind taken for. */
 	pon.id = board->buttons.pon;
 	pin.id = board->buttons.volume_up;
+	if (board->buttons.swap_volume) {
+		volume_down.name = "volume up";
+		volume_down.record = HAKIOS_BUTTON_VOLUME_UP;
+		volume_up.name = "volume down";
+		volume_up.record = HAKIOS_BUTTON_VOLUME_DOWN;
+		pin.name = "volume down's GPIO";
+	}
 	if (board->buttons.pon_name != NULL) {
 		pon.name = board->buttons.pon_name;
 	}

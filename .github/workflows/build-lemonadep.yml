@@ -119,10 +119,13 @@ jobs:
           export LDID="$(command -v ldid)"
           export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$(brew --prefix llvm)/bin:$(cd .. && pwd)/xnu-12377-hakios-deps/host/bin:$PATH"
           darwin/userland/arcturus.sh
-          if [ -f "$OBJ/ArcturusEngine" ]; then
-            "$LDID" -S "$OBJ/ArcturusEngine"
-            cp "$OBJ/ArcturusEngine" out-macos/obj/
-          fi
+          test -f "$OBJ/ArcturusEngine"
+          strings "$OBJ/ArcturusEngine" | grep -q "adreno-660-0x06060001" || {
+            echo "ERROR: ArcturusEngine was not built with ARCTURUS_CHIP_A660" >&2
+            exit 1
+          }
+          "$LDID" -S "$OBJ/ArcturusEngine"
+          cp "$OBJ/ArcturusEngine" out-macos/obj/
 
       - name: Pack macOS artifact
         run: tar -C out-macos -czf lemonadep-macos.tar.gz .

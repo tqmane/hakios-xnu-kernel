@@ -28,6 +28,7 @@ namespace arcturus::engine::a6xx {
 // speedbin of the A635) is a6xx_base + a6xx_gen4 with num_ccu = 2.
 
 #ifdef ARCTURUS_CHIP_A660
+inline constexpr const char* kChipName = "adreno-660-0x06060001";
 inline constexpr uint32_t kChipId = 0x06060001;             // not-in-headers: freedreno_devices.py GPUId(660) / SM8350 LE2120
 inline constexpr bool kHasLpac = true;                       // not-in-headers: freedreno_devices.py a6xx_gen4.has_lpac
 inline constexpr bool kSupportsDoubleThreadsize = true;      // not-in-headers: freedreno_devices.py a6xx_base.supports_double_threadsize
@@ -35,6 +36,7 @@ inline constexpr uint32_t kInstrCacheSize = 127;             // not-in-headers: 
 inline constexpr uint32_t kFibersPerSp = 128 * 2 * 16;       // not-in-headers: freedreno_devices.py, the A660 entry (fibers_per_sp)
 inline constexpr uint32_t kNumSpCores = 3;                   // not-in-headers: freedreno_devices.py num_sp_cores = num_ccu for the A660
 #else
+inline constexpr const char* kChipName = "adreno-635-0x06030500";
 inline constexpr uint32_t kChipId = 0x06030500;             // not-in-headers: freedreno_devices.py GPUId(chip_id=0x..06030500)
 inline constexpr bool kHasLpac = true;                       // not-in-headers: freedreno_devices.py a6xx_gen4.has_lpac
 inline constexpr bool kSupportsDoubleThreadsize = true;      // not-in-headers: freedreno_devices.py a6xx_base.supports_double_threadsize
