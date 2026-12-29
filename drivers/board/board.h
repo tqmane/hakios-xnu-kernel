@@ -349,6 +349,7 @@ struct hakios_board {
 		uint32_t memory;                /* where its reserved memory is */
 		uint32_t memory_size;           /* how much of it the image may take */
 		uint32_t charge_counter_divisor;        /* the battery manager's charge counter, in this many parts of a uAh */
+		uint8_t battmgr_sm8350;         /* SM8350 QTI battmgr property IDs (12/14..17) and integer percent capacity */
 	} adsp;
 
 	/* the microphones' codec (board: mic { }) */

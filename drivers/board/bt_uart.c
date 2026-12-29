@@ -285,7 +285,7 @@ inspect(void)
 }
 
 static bool
-power_on(void)
+supplies_on(void)
 {
 	for (unsigned i = 0; i < W->supply_count; i++) {
 		uint32_t address[] = { rail[i], rail[i] + 4, rail[i] + 8 };
@@ -307,18 +307,20 @@ power_on(void)
 			return false;
 		}
 	}
+	return true;
+}
+
+static bool
+release_enable(void)
+{
 	/* Controller power/reset timing from the vendor Bluetooth power sequence. */
-	sleep_ms(5);
-	enable_changed = true;
 	if (W->enable_gpio >= 0) {
-		hakios_say("bt-uart: BT_EN (gpio%d) low for 50 ms\n", W->enable_gpio);
-		gpio_configure((unsigned)W->enable_gpio, 0, PULL_DOWN, 2, true);
-		gpio_set((unsigned)W->enable_gpio, false);
-		sleep_ms(50);
 		gpio_set((unsigned)W->enable_gpio, true);
 		hakios_say("bt-uart: BT_EN (gpio%d) high\n", W->enable_gpio);
 		sleep_ms(50);
 	} else {
+		sleep_ms(5);
+		enable_changed = true;
 		hakios_say("bt-uart: BT_EN low for 10 ms\n");
 		if (!pmic_write(0x44, 0) || !pmic_write(0x40, 1) || !pmic_write(0x46, 0x80)) {
 			return false;
@@ -328,15 +330,24 @@ power_on(void)
 			return false;
 		}
 		hakios_say("bt-uart: BT_EN high\n");
+		pins_changed = true;
+		gpio_configure(W->sw_ctrl, 0, PULL_NONE, 2, false);
 	}
-	pins_changed = true;
-	gpio_configure(W->sw_ctrl, 0, W->enable_gpio >= 0 ? PULL_DOWN : PULL_NONE, 2, false);
 	for (unsigned i = 0; i < 200 && !gpio_get(W->sw_ctrl); i++) {
 		sleep_ms(1);
 	}
 	hakios_say("bt-uart: sw-ctrl %s after wait (200 ms maximum)\n", gpio_get(W->sw_ctrl) ? "high" : "low");
 	sleep_ms(100);
 	return true;
+}
+
+static bool
+power_on(void)
+{
+	if (!supplies_on()) {
+		return false;
+	}
+	return release_enable();
 }
 
 static bool
@@ -433,7 +444,12 @@ uart_init(unsigned sampling, bool flow)
 		return false;
 	}
 	for (unsigned i = 0; i < 4; i++) {
-		gpio_configure(W->uart_pins[i], W->uart_function, PULL_NONE, 2, false);
+		unsigned pull = PULL_NONE;
+		if (W->enable_gpio >= 0) {
+			/* Match qupv3_se18_4uart active pinctrl: CTS none, RFR/RTS down, TX up, RX none. */
+			pull = (i == 1) ? PULL_DOWN : (i == 2) ? PULL_UP : PULL_NONE;
+		}
+		gpio_configure(W->uart_pins[i], W->uart_function, pull, 2, false);
 	}
 	uart_changed = true;
 	wr(SE(0xe18), 0);                 /* GSI events off, FIFO mode */
@@ -702,7 +718,20 @@ receive_event(uint8_t *event, uint64_t deadline, bool said)
 			return 0;
 		}
 		if (i == 0 && event[0] != 4) {
-			hakios_say("bt-uart: unexpected H4 packet type %#x\n", event[0]);
+			uint8_t extra[16];
+			unsigned n = 0;
+			uint64_t drain_end = now_us() + 50000;
+
+			extra[n++] = event[0];
+			while (n < sizeof(extra) && receive_byte(&extra[n], drain_end)) {
+				n++;
+			}
+			char line[16 * 3 + 1];
+			unsigned at = 0;
+			for (unsigned j = 0; j < n; j++) {
+				at += (unsigned)snprintf(line + at, sizeof(line) - at, "%02x ", extra[j]);
+			}
+			hakios_say("bt-uart: unexpected H4 packet type %#x (raw %u bytes: %s)\n", event[0], n, line);
 			return -1;
 		}
 		if (i == 2) {
@@ -1004,27 +1033,43 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 	if (!inspect() || mode == -1) {
 		goto done;
 	}
-	if (!power_on() || !clocks_on() || (!engine_looked_at && !engine_ready())) {
-		goto failed;
-	}
-	/* The engine's oversampling (16 from QUP 2.5, 32 before) and the controller's CTS are what the first
-	 * answer depends on; each way is tried in turn, the engine's own loopback first. */
-	{
-		static const struct { unsigned sampling; bool flow; } ways[] = { { 16, true }, { 16, false }, { 32, true }, { 32, false } };
-		bool answered = false;
-		bool got_version = false;
-
+	if (W->enable_gpio >= 0) {
+		/* Per btpower.c / bt_wcn6750.c: hold BT_EN low while rails, clocks, UART init and loopback run. */
+		enable_changed = true;
+		pins_changed = true;
+		gpio_set((unsigned)W->enable_gpio, false);
+		gpio_configure((unsigned)W->enable_gpio, 0, PULL_DOWN, 2, true);
+		gpio_configure(W->sw_ctrl, 0, PULL_DOWN, 2, false);
+		if (!supplies_on() || !clocks_on() || (!engine_looked_at && !engine_ready())) {
+			goto failed;
+		}
 		hakios_say("bt-uart: QUP HW version %#x\n", rd(wrapper + 4));
-		for (unsigned w = 0; w < sizeof(ways) / sizeof(ways[0]) && !answered; w++) {
-			if (w > 0) {
-				uart_stop_rx();
-			}
-			if (!uart_init(ways[w].sampling, ways[w].flow)) {
-				goto failed;
-			}
-			uart_state("after setup");
-			uart_loopback();
-			if (W->enable_gpio >= 0) {
+		if (!uart_init(16, true)) {
+			goto failed;
+		}
+		uart_state("after setup (BT_EN low)");
+		uart_loopback();
+		hakios_say("bt-uart: BT_EN (gpio%d) held low 150 ms for discharge\n", W->enable_gpio);
+		sleep_ms(150);
+		if (!release_enable()) {
+			goto failed;
+		}
+		uart_stop_rx();
+		wr(SE(0x630), START);
+		uart_state("after BT_EN high");
+		{
+			static const struct { unsigned sampling; bool flow; } ways[] = { { 16, true }, { 16, false }, { 32, true }, { 32, false } };
+			bool answered = false;
+			bool got_version = false;
+
+			for (unsigned w = 0; w < sizeof(ways) / sizeof(ways[0]) && !answered; w++) {
+				if (w > 0) {
+					uart_stop_rx();
+					if (!uart_init(ways[w].sampling, ways[w].flow)) {
+						goto failed;
+					}
+					uart_state("retry setup");
+				}
 				hakios_say("bt-uart: sending Qualcomm EDL_PATCH_GETVER\n");
 				answered = transmit(getver, sizeof(getver)) && wait_event(true);
 				if (answered) {
@@ -1033,20 +1078,49 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 					hakios_say("bt-uart: sending HCI_Reset\n");
 					answered = transmit(reset, sizeof(reset)) && wait_event(false);
 				}
-			} else {
-				hakios_say("bt-uart: sending HCI_Reset\n");
-				answered = transmit(reset, sizeof(reset)) && wait_event(false);
+				uart_state(answered ? "answered" : "no answer");
 			}
-			uart_state(answered ? "answered" : "no answer");
-		}
-		if (!answered) {
-			goto failed;
-		}
-		if (!got_version) {
-			hakios_say("bt-uart: sending Qualcomm EDL_PATCH_GETVER\n");
-			if (!transmit(getver, sizeof(getver)) || !wait_event(true)) {
+			if (!answered) {
 				goto failed;
 			}
+			if (!got_version) {
+				hakios_say("bt-uart: sending Qualcomm EDL_PATCH_GETVER\n");
+				if (!transmit(getver, sizeof(getver)) || !wait_event(true)) {
+					goto failed;
+				}
+			}
+		}
+	} else {
+		if (!power_on() || !clocks_on() || (!engine_looked_at && !engine_ready())) {
+			goto failed;
+		}
+		/* The engine's oversampling (16 from QUP 2.5, 32 before) and the controller's CTS are what the first
+		 * answer depends on; each way is tried in turn, the engine's own loopback first. */
+		{
+			static const struct { unsigned sampling; bool flow; } ways[] = { { 16, true }, { 16, false }, { 32, true }, { 32, false } };
+			bool answered = false;
+
+			hakios_say("bt-uart: QUP HW version %#x\n", rd(wrapper + 4));
+			for (unsigned w = 0; w < sizeof(ways) / sizeof(ways[0]) && !answered; w++) {
+				if (w > 0) {
+					uart_stop_rx();
+				}
+				if (!uart_init(ways[w].sampling, ways[w].flow)) {
+					goto failed;
+				}
+				uart_state("after setup");
+				uart_loopback();
+				hakios_say("bt-uart: sending HCI_Reset\n");
+				answered = transmit(reset, sizeof(reset)) && wait_event(false);
+				uart_state(answered ? "answered" : "no answer");
+			}
+			if (!answered) {
+				goto failed;
+			}
+		}
+		hakios_say("bt-uart: sending Qualcomm EDL_PATCH_GETVER\n");
+		if (!transmit(getver, sizeof(getver)) || !wait_event(true)) {
+			goto failed;
 		}
 	}
 	if (mode == 2 && W->rampatch != NULL && fw) {

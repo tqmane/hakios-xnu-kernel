@@ -779,6 +779,7 @@ step_survey(void)
 static uint32_t adsp_memory, adsp_memory_size;  /* the board's adsp { } memory and memory_size */
 static const char *adsp_firmware = "fw";        /* ... and its firmware directory */
 static uint32_t charge_counter_divisor = 1;     /* ... and what its battery manager counts charge in */
+static bool battmgr_sm8350;                     /* SM8350 property IDs and integer-% capacity */
 #define PAS_ADSP                1               /* dt: qcom,pas-id */
 
 /*
@@ -2862,18 +2863,26 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 		struct hakios_battery_state b = { .size = sizeof(b) };
 		uint32_t capacity = 0, status = 0, present = 0, volt = 0, curr = 0, temp = 0, usb = 0;
 		uint32_t usb_type = 0, usb_volt = 0, usb_curr = 0, charge = 0;
+		uint32_t prop_temp = battmgr_sm8350 ? 12u : BATT_TEMP;
+		uint32_t prop_chg_counter = battmgr_sm8350 ? 14u : BATT_CHG_COUNTER;
+		uint32_t prop_cycles = battmgr_sm8350 ? 15u : BATT_CYCLE_COUNT;
+		uint32_t prop_design = battmgr_sm8350 ? 16u : BATT_CHG_FULL_DESIGN;
+		uint32_t prop_full = battmgr_sm8350 ? 17u : BATT_CHG_FULL;
 		static uint32_t full, design, cycles;
 		bool good = battmgr_get(BATTMGR_BATTERY_GET, BATT_CAPACITY, &capacity) &&
 		    battmgr_get(BATTMGR_BATTERY_GET, BATT_STATUS, &status) &&
 		    battmgr_get(BATTMGR_BATTERY_GET, BATT_PRESENT, &present) &&
 		    battmgr_get(BATTMGR_BATTERY_GET, BATT_VOLT_NOW, &volt) &&
 		    battmgr_get(BATTMGR_BATTERY_GET, BATT_CURR_NOW, &curr) &&
-		    battmgr_get(BATTMGR_BATTERY_GET, BATT_TEMP, &temp) &&
+		    battmgr_get(BATTMGR_BATTERY_GET, prop_temp, &temp) &&
 		    battmgr_get(BATTMGR_USB_GET, USB_ONLINE, &usb);
 
 		if (good) {
+			uint32_t pct_hundredths = (battmgr_sm8350 && capacity <= 100u) ? capacity * 100u : capacity;
+			int32_t temp_hundredths = (battmgr_sm8350 && temp > 0u && temp < 1000u) ? (int32_t)(temp * 10u) : (int32_t)temp;
+
 			/* (what may be missing without harm, and the capacities and the cycles only now and then: they hardly change) */
-			(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_COUNTER, &charge);
+			(void)battmgr_get(BATTMGR_BATTERY_GET, prop_chg_counter, &charge);
 			charge = battmgr_charge_uah(charge);
 			if (usb) {
 				(void)battmgr_get(BATTMGR_USB_GET, USB_TYPE, &usb_type);
@@ -2881,14 +2890,14 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 				(void)battmgr_get(BATTMGR_USB_GET, USB_CURR_NOW, &usb_curr);
 			}
 			if (round % 30 == 0 || full == 0) {
-				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL, &full);
-				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL_DESIGN, &design);
-				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CYCLE_COUNT, &cycles);
+				(void)battmgr_get(BATTMGR_BATTERY_GET, prop_full, &full);
+				(void)battmgr_get(BATTMGR_BATTERY_GET, prop_design, &design);
+				(void)battmgr_get(BATTMGR_BATTERY_GET, prop_cycles, &cycles);
 			}
-			b.percent_hundredths = (int32_t)capacity;
+			b.percent_hundredths = (int32_t)pct_hundredths;
 			b.voltage_uv = (int32_t)volt;
 			b.current_ua = (int32_t)curr;
-			b.temperature_hundredths = (int32_t)temp;
+			b.temperature_hundredths = temp_hundredths;
 			b.present = present != 0;
 			b.external = usb != 0;
 			b.status = (int32_t)status;
@@ -3391,6 +3400,7 @@ hakios_adsp_init(void)
 	if (board->adsp.charge_counter_divisor != 0) {
 		charge_counter_divisor = board->adsp.charge_counter_divisor;
 	}
+	battmgr_sm8350 = board->adsp.battmgr_sm8350 != 0;
 	if (last_step == 0) {
 		/* all of it, on a thread of its own, and left up */
 		last_step = STEPS;

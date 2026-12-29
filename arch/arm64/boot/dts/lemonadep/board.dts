@@ -10,7 +10,7 @@
 
 	features = "buttons-pmic", "touch-synaptics-tcm", "gpu-a660",
 	           "cpufreq-epss", "ddr-rpmh", "display-scan",
-	           "adsp", "bluetooth-wcn-uart";
+	           "adsp", "mic-wcd938x", "bluetooth-wcn-uart";
 
 	// Panel: qcom,mdss_dsi_samsung_amb670yf01_dsc_cmd (1440x3216 DSC command mode).
 	// DCS 0x51 is 2-byte MSB-first (e.g. `51 07 ff` = normal max 2047) per live FDT.
@@ -92,6 +92,11 @@
 		firmware = "fw";
 		memory = <0x86100000>;
 		memory-size = <0x02100000>;
+		battmgr-sm8350;
+	};
+
+	mic {
+		codec-reset = <88>;              // wcd938x_reset_active (TLMM gpio88)
 	};
 
 	// QCA6490 / WCN6855 Bluetooth on QUPv3 SE18 (qupv3_wrap2_s4, 0x890000), TLMM BT_EN GPIO 65.

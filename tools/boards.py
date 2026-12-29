@@ -162,7 +162,7 @@ BOARD_SCHEMA = {
                 'swap_volume': (bool, False)},
     'rtc': {'peripheral': (int, True), 'name': (str, False)},
     'adsp': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True),
-             'charge_counter_divisor': (int, False)},
+             'charge_counter_divisor': (int, False), 'battmgr_sm8350': (bool, False)},
     'gpu': {'model': (str, True), 'chip_id': (int, True), 'firmware': (str, True), 'gmem_kb': (int, True),
             'primitive_fifo': (int, True), 'hang_cycles': (int, True), 'uche_cmdq_config': (int, False),
             'speed_fuse': (int, True), 'gaming_fuse': (int, True), 'highest_bank_bit': (int, True),
@@ -1184,7 +1184,8 @@ def table_text(socs, boards):
         if adsp:
             out.append(f'\t\t.adsp = {{ .firmware = {c_string(adsp["firmware"])}, .memory = {adsp["memory"]:#010x}, '
                        f'.memory_size = {adsp["memory_size"]:#010x}, '
-                       f'.charge_counter_divisor = {adsp.get("charge_counter_divisor", 1)} }},')
+                       f'.charge_counter_divisor = {adsp.get("charge_counter_divisor", 1)}, '
+                       f'.battmgr_sm8350 = {int(adsp.get("battmgr_sm8350", False))} }},')
         radio = board.get('wifi')
         if radio:
             supplies = ", ".join(c_string(name) for name in radio.get("supplies", ["", "", ""]))

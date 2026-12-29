@@ -50,6 +50,17 @@
 		smem-lock = <0x01f43000>;        // syscon@1f40000 + hwlock 3 * 0x1000
 	};
 
+	lpass {
+		tx-macro = <0x03220000>;         // tx-macro@3220000
+		va-macro = <0x03370000>;         // va-macro@3370000
+		tx-swr = <0x03230000>;           // tx_swr_master swrm-io-base
+		tx-swr-hctl = <0x032a90a8>;      // tx_swr_master qcom,swrm-hctl-reg
+		lpi = <0x033c0000>;              // lpi_pinctrl@33c0000
+		lpi-slew = <0x0355a000>;         // qcom,slew-reg
+		swr-tx-pins = <0 1 2 14>;        // tx_swr_clk/data0/data1/data2
+		swr-tx-slew = <0 2 4 6>;         // qcom,lpi-slew-offset-tbl[0,1,2,14]
+	};
+
 	rpmh {
 		cmd-db = <0x80860000>;           // reserved-memory@80860000 (qcom,cmd-db)
 		cmd-db-size = <0x20000>;
