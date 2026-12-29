@@ -6229,8 +6229,10 @@ uim_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
 		static const char *const app_states[] = { "unknown", "detected", "PIN1 WANTED", "PUK1 wanted", "personalization", "PIN1 blocked",
 			"illegal", "READY" };
 		unsigned at = 8, slots = v[8], first_card = ~0u, primary_gw = (unsigned)(v[0] | v[1] << 8);
+		uint32_t wanted_slot = 0;
 		uint8_t ready_aid[1 + 32] = { 0 };     /* the AID (a length, then the bytes) of a READY USIM in logical slot 1 */
 
+		PE_parse_boot_argn("modem_sim_slot", &wanted_slot, sizeof(wanted_slot));
 		tell("mpss: uim: the primary GW application is slot %u application %u (0xff: none)\n", v[1], v[0]);
 		at = 9;
 		for (unsigned slot = 0; slot < slots && at + 6 <= size; slot++) {
@@ -6261,6 +6263,15 @@ uim_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
 				}
 				at += 7 + aid + 7;
 			}
+		}
+		if (wanted_slot >= 2 && wanted_slot <= slots && !sim_slot_switched && !option("modem_sim_switch_off") && uim_port != NULL) {
+			uint8_t sw[7 + 4 + 7] = { 0, 0x34, 0, UIM_SWITCH_SLOT & 0xff, UIM_SWITCH_SLOT >> 8, 11, 0,
+						  1, 1, 0, 1, 2, 4, 0, (uint8_t)wanted_slot, 0, 0, 0 };
+
+			sim_slot_switched = true;
+			tell("mpss: uim: LOGICAL SLOT 1 IS POINTED AT PHYSICAL SLOT %u (modem_sim_slot=%u)\n", wanted_slot, wanted_slot);
+			qrtr_send(uim_port, uim_node, uim_port_number, sw, sizeof(sw));
+			return;
 		}
 		/*
 		 * The first (logical) slot is the primary subscription's, the one NAS registers with. On this phone

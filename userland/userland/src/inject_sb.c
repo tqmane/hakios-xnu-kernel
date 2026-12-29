@@ -490,12 +490,32 @@ gpu_draws(void)
 	char arguments[1024] = "";
 	size_t size = sizeof(arguments) - 1;
 	const char *argument;
+	bool has_args;
 	io_service_t gpu;
 
+	has_args = sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0;
+	if (has_args) {
+		for (argument = arguments; (argument = strstr(argument, "plain_vibrancy=")) != NULL; argument += 15) {
+			if (argument == arguments || argument[-1] == ' ') {
+				if (argument[15] != '0') {
+					return false;
+				}
+				break;
+			}
+		}
+		for (argument = arguments; (argument = strstr(argument, "metal=")) != NULL; argument += 6) {
+			if (argument == arguments || argument[-1] == ' ') {
+				if (argument[6] != '0') {
+					return true;
+				}
+				break;
+			}
+		}
+	}
 	if (access(HAKIOS_GL, R_OK) != 0) {
 		return false;
 	}
-	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
+	if (has_args) {
 		for (argument = arguments; (argument = strstr(argument, "gl=")) != NULL; argument += 3) {
 			if (argument == arguments || argument[-1] == ' ') {
 				return argument[3] != '0';
@@ -525,6 +545,7 @@ static void
 plain_vibrancy(void)
 {
 	if (gpu_draws()) {
+		say("hakios: SpringBoard: GPU draws, vibrant views left as iOS has them (plain_vibrancy=1: plain)\n");
 		return;
 	}
 	CFPreferencesSetAppValue(CFSTR("BSUIVibrancyEffectViewDisabled"), kCFBooleanTrue, kCFPreferencesCurrentApplication);
