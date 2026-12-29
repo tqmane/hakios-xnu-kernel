@@ -70,6 +70,7 @@ enum {
 	HAKIOS_HAS_TOUCH_SYNAPTICS_TCM = 1u << 23, /* a Synaptics TCM controller (e.g. S3908) on I2C, wired as touch-i2c { }
 	                                         * says (board/synaptics_tcm.c) */
 	HAKIOS_HAS_HAPTIC_AW8697   = 1u << 24,  /* an Awinic AW8697 vibration motor driver (board/haptic.c) */
+	HAKIOS_HAS_SPEAKER_TFA9874 = 1u << 25,  /* two NXP TFA9874 amplifiers on I2C + MI2S (board/speaker.c, board/sound.c) */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 };
 

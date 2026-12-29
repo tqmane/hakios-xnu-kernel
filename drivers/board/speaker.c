@@ -689,6 +689,10 @@ faulty(struct amplifier *a, uint16_t *status)
 bool
 hakios_speaker_prepare(const uint8_t *acf, uint64_t size)
 {
+	if (hakios_board_has(HAKIOS_HAS_SPEAKER_TFA9874) && !hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261)) {
+		say("speaker: TFA9874 playback not enabled yet (use sound=1..2)\n");
+		return false;
+	}
 	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261) || hakios_board()->pins.tlmm == 0) {
 		say("speaker: not on this board: its board.dts lists no \"speaker-aw88261\", or its SoC file has no pins { }\n");
 		return false;
@@ -787,6 +791,10 @@ hakios_speaker_prepare(const uint8_t *acf, uint64_t size)
 bool
 hakios_speaker_start(void)
 {
+	if (hakios_board_has(HAKIOS_HAS_SPEAKER_TFA9874) && !hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261)) {
+		say("speaker: TFA9874 playback not enabled yet (use sound=1..2)\n");
+		return false;
+	}
 	/*
 	 * Both prepared, before either is started. A preparing that stopped at the second (another chip there, its fuses
 	 * not read) leaves the first prepared and not broken: asked to start, the first would be powered up and unmuted,
@@ -867,6 +875,10 @@ hakios_speaker_start(void)
 bool
 hakios_speaker_volume(uint32_t below, uint32_t step_ms)
 {
+	if (hakios_board_has(HAKIOS_HAS_SPEAKER_TFA9874) && !hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261)) {
+		say("speaker: TFA9874 playback not enabled yet (use sound=1..2)\n");
+		return false;
+	}
 	uint16_t status;
 
 	for (unsigned i = 0; i < 2; i++) {
@@ -1012,6 +1024,9 @@ hakios_speaker_monitor(bool tell)
 void
 hakios_speaker_stop(void)
 {
+	if (hakios_board_has(HAKIOS_HAS_SPEAKER_TFA9874) && !hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261)) {
+		return;
+	}
 	if (broken) {
 		power_down_again();     /* (already powered down, but for one that was not read back so) */
 		return;
@@ -1048,6 +1063,9 @@ hakios_speaker_stop(void)
 void
 hakios_speaker_quiesce(void)
 {
+	if (hakios_board_has(HAKIOS_HAS_SPEAKER_TFA9874) && !hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261)) {
+		return;
+	}
 	bool any = false, interrupted;
 	struct i2c_gpio as_found;
 
@@ -1077,6 +1095,31 @@ hakios_speaker_quiesce(void)
 static void
 show_amplifiers(void)
 {
+	if (hakios_board_has(HAKIOS_HAS_SPEAKER_TFA9874) && !hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261)) {
+		static const struct {
+			uint8_t reg;
+			const char *name;
+		} tfa_regs[] = {
+			{ 0x03, "REV" }, { 0x00, "SYS_CTRL" }, { 0x10, "STATUS0" }, { 0x11, "STATUS1" }, { 0x20, "TDM_CONFIG0" },
+		};
+
+		for (unsigned i = 0; i < 2; i++) {
+			uint16_t rev = 0, value = 0;
+
+			if (!register_read(amplifiers[i].address, 0x03, &rev)) {
+				say("speaker: nobody at I2C address %#x: held in reset, not powered, or not there\n", amplifiers[i].address);
+				continue;
+			}
+			say("speaker: the amplifier %s is there: REV 0x%04x%s\n", amplifiers[i].where, rev,
+			    (rev & 0x00ff) == 0x74 ? ", an NXP TFA9874" : "");
+			for (unsigned r = 1; r < sizeof(tfa_regs) / sizeof(tfa_regs[0]); r++) {
+				if (register_read(amplifiers[i].address, tfa_regs[r].reg, &value)) {
+					say("speaker:   register 0x%02x (%s) = 0x%04x\n", tfa_regs[r].reg, tfa_regs[r].name, value);
+				}
+			}
+		}
+		return;
+	}
 	/* the chip ID, then registers that every chip of the family has at the same place and that reading does not change */
 	static const struct {
 		uint8_t reg;
@@ -1165,9 +1208,9 @@ hakios_speaker_init(void)
 	if (!PE_parse_boot_argn("speaker_probe", &probe_level, sizeof(probe_level)) || probe_level == 0) {
 		return;
 	}
-	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261)) {
+	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261) && !hakios_board_has(HAKIOS_HAS_SPEAKER_TFA9874)) {
 		/* every address below is one phone's: not on a board that does not say it is wired the same */
-		say("speaker: disabled: this board's board.dts lists no \"speaker-aw88261\"\n");
+		say("speaker: disabled: this board's board.dts lists no \"speaker-aw88261\" or \"speaker-tfa9874\"\n");
 		probe_level = 0;
 		return;
 	}

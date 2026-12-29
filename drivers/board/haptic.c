@@ -307,6 +307,37 @@ put(uint8_t reg, uint8_t value)
 	return true;
 }
 
+/* OnePlus aw8697.c transitions: mask UVLO (bit 6 of SYSINTM) in standby, clear SYSINT after transitions. */
+static void
+aw97_clear_int(void)
+{
+	uint8_t dummy = 0;
+
+	(void)get(AW97_SYSINT, &dummy);
+}
+
+static bool
+aw97_standby(void)
+{
+	if (!put(AW97_SYSINTM, 0xb9) || !put(AW97_SYSCTRL, 0x41)) {
+		return false;
+	}
+	wait_ms(1);
+	aw97_clear_int();
+	return true;
+}
+
+static bool
+aw97_active(uint8_t sysctrl)
+{
+	if (!put(AW97_SYSCTRL, sysctrl)) {
+		return false;
+	}
+	wait_ms(1);
+	aw97_clear_int();
+	return put(AW97_SYSINTM, 0x99);
+}
+
 /* The chip's interrupt flags (reading clears them): false, and the chip given up on, if one is a fault. */
 static bool
 healthy(const char *when)
@@ -473,7 +504,7 @@ configure(void)
 				return false;
 			}
 		}
-		if (!put(AW97_TRIM_LRA, hakios_board()->haptic.f0_calibration)) {
+		if (!put(AW97_TRIM_LRA, hakios_board()->haptic.f0_calibration) || !aw97_standby()) {
 			return false;
 		}
 		return healthy("after the configuration");
@@ -588,7 +619,7 @@ load_waveforms(void)
 	length = (uint32_t)size - 4;
 	say("haptic: Android's waveforms: %u bytes from %#x on, %u waveforms\n", length, base, (unsigned)(((file[5] << 8 | file[6]) -
 	    base - 1) / 4));
-	if (!wait_standby(250) || !(is_aw8697 ? put(AW97_SYSCTRL, 0x60) : put(AW_SYSCTRL3, (uint8_t)(android_regs[AW_SYSCTRL3] | 0x04)))) {
+	if (!wait_standby(250) || !(is_aw8697 ? aw97_active(0x60) : put(AW_SYSCTRL3, (uint8_t)(android_regs[AW_SYSCTRL3] | 0x04)))) {
 		give_up("the RAM could not be opened");
 		return false;
 	}
@@ -620,7 +651,7 @@ load_waveforms(void)
 			return false;
 		}
 	}
-	if (!(is_aw8697 ? put(AW97_SYSCTRL, 0x41) : put(AW_SYSCTRL3, android_regs[AW_SYSCTRL3]))) {
+	if (!(is_aw8697 ? aw97_standby() : put(AW_SYSCTRL3, android_regs[AW_SYSCTRL3]))) {
 		return false;
 	}
 	say("haptic: Android's waveforms are in the chip's RAM and read back as written\n");
@@ -643,7 +674,7 @@ play_effect(unsigned effect)
 		return false;
 	}
 	if (is_aw8697) {
-		if (!put(AW97_SYSCTRL, 0x40) || !put(AW97_WAVSEQ1, (uint8_t)effect) || !put(AW97_WAVSEQ2, 0x00) ||
+		if (!aw97_active(0x40) || !put(AW97_WAVSEQ1, (uint8_t)effect) || !put(AW97_WAVSEQ2, 0x00) ||
 		    !put(AW97_WAVLOOP1, 0x00) || !put(AW97_DATDBG, gain) || !healthy("before playing")) {
 			return false;
 		}
@@ -670,11 +701,11 @@ play_effect(unsigned effect)
 
 		say("haptic: STILL PLAYING after %u ms: stopped\n", HAPTIC_MAX_MS);
 		(void)regs_write(is_aw8697 ? AW97_GO : AW_PLAYCFG4, &stop, 1);
-		if (!wait_standby(50) || (is_aw8697 && !put(AW97_SYSCTRL, 0x41))) {
+		if (!wait_standby(50) || (is_aw8697 && !aw97_standby())) {
 			give_up("it does not stop");
 			return false;
 		}
-	} else if (is_aw8697 && !put(AW97_SYSCTRL, 0x41)) {
+	} else if (is_aw8697 && !aw97_standby()) {
 		return false;
 	}
 	say("haptic: the waveform has played: back in standby after %llu ms (states seen meanwhile: %#x, a bit each; 0 is "
@@ -811,7 +842,7 @@ start_waveform(unsigned waveform, bool forever, uint8_t gain)
 
 	staged = false;
 	if (is_aw8697) {
-		if (!put(AW97_SYSCTRL, 0x40) || !put(AW97_WAVSEQ1, (uint8_t)waveform) || !put(AW97_WAVSEQ2, 0x00) ||
+		if (!aw97_active(0x40) || !put(AW97_WAVSEQ1, (uint8_t)waveform) || !put(AW97_WAVSEQ2, 0x00) ||
 		    !put(AW97_WAVLOOP1, forever ? 0xf0 : 0x00) || !put(AW97_DATDBG, gain)) {
 			return false;
 		}
@@ -834,7 +865,7 @@ stop_waveform(void)
 	uint8_t stop = is_aw8697 ? 0x00 : 0x02;
 
 	if (!regs_write(is_aw8697 ? AW97_GO : AW_PLAYCFG4, &stop, 1) || !wait_standby(50) ||
-	    (is_aw8697 && !put(AW97_SYSCTRL, 0x41))) {
+	    (is_aw8697 && !aw97_standby())) {
 		give_up("it does not stop");
 		return false;
 	}
@@ -853,7 +884,7 @@ stage_tap(void)
 	uint8_t gain = tap_gain != 0 ? (uint8_t)tap_gain : top_gain();
 
 	if (is_aw8697) {
-		staged = put(AW97_SYSCTRL, 0x40) && put(AW97_WAVSEQ1, (uint8_t)tap_waveform) && put(AW97_WAVSEQ2, 0x00) &&
+		staged = aw97_active(0x40) && put(AW97_WAVSEQ1, (uint8_t)tap_waveform) && put(AW97_WAVSEQ2, 0x00) &&
 		    put(AW97_WAVLOOP1, 0x00) && put(AW97_DATDBG, gain);
 	} else {
 		staged = put(AW_PLAYCFG3, 0x04) && put(AW_WAVCFG1, (uint8_t)tap_waveform) && put(AW_WAVCFG2, 0x00) &&

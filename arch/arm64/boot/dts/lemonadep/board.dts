@@ -10,7 +10,7 @@
 
 	features = "buttons-pmic", "touch-synaptics-tcm", "gpu-a660",
 	           "cpufreq-epss", "ddr-rpmh", "display-scan",
-	           "adsp", "mic-wcd938x", "torch-pm8350c", "haptic-aw8697", "bluetooth-wcn-uart";
+	           "adsp", "mic-wcd938x", "torch-pm8350c", "haptic-aw8697", "speaker-tfa9874", "bluetooth-wcn-uart";
 
 	// Panel: qcom,mdss_dsi_samsung_amb670yf01_dsc_cmd (1440x3216 DSC command mode).
 	// DCS 0x51 is 2-byte MSB-first (e.g. `51 07 ff` = normal max 2047) per live FDT.
@@ -110,6 +110,16 @@
 		reset = <75>;
 		interrupt = <14>;
 		f0-calibration = <0x00>;
+	};
+
+	speaker {
+		sda = <76>;
+		scl = <77>;
+		addresses = <0x34 0x35>;
+		interrupts = <15 42>;            // TFA9874 reset GPIOs on LE2120 (0x0f, 0x2a)
+		sound-pins = <120 122 121 124>;  // mi2s2: SCK, WS, SD0(DIN), SD1(DOUT)
+		sound-function = <1>;            // func 1 on 120/122/121 (124 uses func 3 in sound.c)
+		tdm = <2>;                       // tertiary (TERT_MI2S_RX = 0x1004, clock 0x104)
 	};
 
 	// QCA6490 / WCN6855 Bluetooth on QUPv3 SE18 (qupv3_wrap2_s4, 0x890000), TLMM BT_EN GPIO 65.
