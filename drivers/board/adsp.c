@@ -951,12 +951,24 @@ step_firmware(void)
 		printf("adsp: %u: adsp.mdt is not such a header (%llu bytes)\n", step, size);
 		goto fail;
 	}
+	bool relocatable = false;
+	uint32_t raw_lowest = ~0u;
+	for (uint32_t i = 0; i < count; i++) {
+		mdt_segment(header, i, &segment);
+		if (mdt_loaded(&segment)) {
+			relocatable |= (segment.flags & (1u << 27)) != 0;
+			raw_lowest = segment.paddr < raw_lowest ? segment.paddr : raw_lowest;
+		}
+	}
 	for (uint32_t i = 0; i < count; i++) {
 		char name[16];
 
 		mdt_segment(header, i, &segment);
 		if (!mdt_loaded(&segment)) {
 			continue;
+		}
+		if (relocatable && raw_lowest != ~0u) {
+			segment.paddr = segment.paddr - raw_lowest + ADSP_MEMORY;
 		}
 		if (!mdt_within(&segment, ADSP_MEMORY, ADSP_MEMORY_SIZE)) {
 			printf("adsp: %u: segment %u (%#x, %#x bytes) is not within the DSP's memory\n", step, i, segment.paddr,

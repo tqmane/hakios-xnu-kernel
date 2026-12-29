@@ -107,8 +107,8 @@
 		uart-function = <1>;
 		enable-gpio = <65>;
 		sw-ctrl = <153>;
-		supplies = "smpb10", "smpb11", "smpc1", "smpb12", "ldoe7";
-		supply-mv = <1800 950 1880 1350 2800>;
+		supplies = "smpb11", "smpc1", "smpb12", "ldoe7";
+		supply-mv = <950 1880 1350 2800>;
 	};
 
 	boot {
