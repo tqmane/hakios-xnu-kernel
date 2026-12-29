@@ -435,7 +435,7 @@ afe_on(void)
 	};
 	struct afe_slot_mapping mapping = { .version = 1, .channels = 2, .bits = PORT_BITS, .align = 0,
 		                            .offsets = { 0, 4, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff } };
-	struct afe_i2s i2s = { .version = 1, .bit_width = 24, .channel_mode = 1, .mono_stereo = 1, .ws_src = 1,
+	struct afe_i2s i2s = { .version = 1, .bit_width = 24, .channel_mode = 2, .mono_stereo = 1, .ws_src = 1,
 		               .rate = RATE, .data_format = 0, .reserved = 0 };
 	uint16_t start[2] = { PORT, 0 };
 
@@ -446,7 +446,7 @@ afe_on(void)
 		if (!clock_on) {
 			return false;
 		}
-		if (!afe_port_param("the MI2S port: 24-bit stereo 48 kHz SD0 internal WS",
+		if (!afe_port_param("the MI2S port: 24-bit stereo 48 kHz SD1 internal WS",
 		    AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_I2S_CONFIG, &i2s, sizeof(i2s))) {
 			return false;
 		}
