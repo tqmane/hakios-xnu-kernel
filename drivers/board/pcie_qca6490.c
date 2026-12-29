@@ -214,6 +214,7 @@ static vm_offset_t tlmm;
 #define WIFI_EXTRA_L3_MAX               64u
 
 #define WLFW_SERVICE_ID                 0x45u
+#define HAKIOS_QRTR_MAX                 8192u
 #define QMI_WLFW_IND_REGISTER_REQ       0x0020u
 #define QMI_WLFW_CAP_REQ                0x0024u
 #define QMI_WLFW_HOST_CAP_REQ           0x0034u
