@@ -143,13 +143,15 @@ static vm_offset_t tlmm;
 #define CONF_PHYS                       0x60100000UL
 #define CONF_SIZE                       0x00001000UL
 
-#define BAR0_WIN_PHYS                   0x60300000UL
-#define BAR0_WIN_SIZE                   0x00400000UL
+#define BAR0_WIN_PHYS                   0x60400000UL
+#define BAR0_WIN_SIZE                   0x00200000UL
 
 /* MHI & BHI register offsets inside BAR0. */
 #define MHI_MHIREGLEN                   0x000u
 #define MHI_MHIVER                      0x008u
 #define MHI_MHICFG                      0x010u
+#define MHI_CHDBOFF                     0x018u
+#define MHI_ERDBOFF                     0x020u
 #define MHI_BHIOFF                      0x028u
 #define MHI_MHICTRL                     0x038u
 #define MHI_MHISTATUS                   0x048u
@@ -159,6 +161,7 @@ static vm_offset_t tlmm;
 #define BHI_EXECENV                     0x028u
 #define BHI_STATUS                      0x02cu
 #define BHI_ERRCODE                     0x030u
+#define BHI_SERIALNU                    0x040u
 
 /* Verbatim 75-entry QMP PHY init sequence from LE2120 live FDT qcom,phy-sequence. */
 static const struct {
@@ -706,22 +709,35 @@ step6_ep_and_mhi(void)
 		wr(conf_base + 0x14u, 0u);
 	}
 	wr(conf_base + 0x04u, rd(conf_base + 0x04u) | 0x06u);
+	tell("step 6: BAR0 assigned=%#x hi=%#x CMD/STS=%#x\n",
+	    rd(conf_base + 0x10u), is_64 ? rd(conf_base + 0x14u) : 0u, rd(conf_base + 0x04u));
 
-	/* iATU region 1: outbound MEM window covering 0x60300000..0x63ffffff. */
-	iatu_program(1, 0x00u, (uint32_t)BAR0_WIN_PHYS, 0u, 0x63ffffffu, (uint32_t)BAR0_WIN_PHYS, 0u);
+	/* Try direct outbound MEM (no iATU region 1, matching pci-msm.c) first. */
+	uint32_t reglen = rd(bar0_base + MHI_MHIREGLEN);
+	if (reglen == 0xffffffffu || reglen == 0u) {
+		tell("step 6: direct MHIREGLEN=%#x; enabling iATU1 for %#lx..%#lx\n",
+		    reglen, BAR0_WIN_PHYS, BAR0_WIN_PHYS + BAR0_WIN_SIZE - 1u);
+		iatu_program(1, 0x00u, (uint32_t)BAR0_WIN_PHYS, 0u,
+		    (uint32_t)(BAR0_WIN_PHYS + BAR0_WIN_SIZE - 1u), (uint32_t)BAR0_WIN_PHYS, 0u);
+		reglen = rd(bar0_base + MHI_MHIREGLEN);
+		tell("step 6: iATU1 MHIREGLEN=%#x\n", reglen);
+	} else {
+		tell("step 6: direct MHIREGLEN=%#x (no iATU1 needed)\n", reglen);
+	}
 
 	bhioff = rd(bar0_base + MHI_BHIOFF);
-	tell("step 6: MHI MHIREGLEN=%#x MHIVER=%#x MHICFG=%#x BHIOFF=%#x MHICTRL=%#x MHISTATUS=%#x\n",
-	    rd(bar0_base + MHI_MHIREGLEN), rd(bar0_base + MHI_MHIVER),
-	    rd(bar0_base + MHI_MHICFG), bhioff,
-	    rd(bar0_base + MHI_MHICTRL), rd(bar0_base + MHI_MHISTATUS));
+	tell("step 6: MHI MHIREGLEN=%#x MHIVER=%#x MHICFG=%#x CHDBOFF=%#x ERDBOFF=%#x BHIOFF=%#x MHICTRL=%#x MHISTATUS=%#x\n",
+	    reglen, rd(bar0_base + MHI_MHIVER), rd(bar0_base + MHI_MHICFG),
+	    rd(bar0_base + MHI_CHDBOFF), rd(bar0_base + MHI_ERDBOFF),
+	    bhioff, rd(bar0_base + MHI_MHICTRL), rd(bar0_base + MHI_MHISTATUS));
 
-	if (bhioff != 0xffffffffu && bhioff < 0x100000u && (bhioff & 3u) == 0u) {
+	if (bhioff != 0xffffffffu && bhioff < BAR0_WIN_SIZE && (bhioff & 3u) == 0u) {
 		vm_offset_t bhi = bar0_base + bhioff;
 
-		tell("step 6: BHI VER_MIN=%#x VER_MAJ=%#x EXECENV=%#x STATUS=%#x ERRCODE=%#x\n",
+		tell("step 6: BHI VER_MIN=%#x VER_MAJ=%#x EXECENV=%#x STATUS=%#x ERRCODE=%#x SERIALNU=%#x\n",
 		    rd(bhi + BHI_VER_MIN), rd(bhi + BHI_VER_MAJ),
-		    rd(bhi + BHI_EXECENV), rd(bhi + BHI_STATUS), rd(bhi + BHI_ERRCODE));
+		    rd(bhi + BHI_EXECENV), rd(bhi + BHI_STATUS),
+		    rd(bhi + BHI_ERRCODE), rd(bhi + BHI_SERIALNU));
 	} else {
 		tell("step 6: BHIOFF=%#x out of range; skipping BHI readout\n", bhioff);
 	}
