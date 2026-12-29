@@ -696,9 +696,10 @@ static bool is_tfa9874(void)
 #define TFA_SYS_CTRL1           0x01            /* [2] MANSCONF */
 #define TFA_AUDIO_CTRL          0x02            /* [4] INPLEV */
 #define TFA_REV                 0x03            /* rev 0x0c74 */
-#define TFA_STATUS0             0x10            /* sticky: [2] OTDS, [3] OCDS, [4] UVDS, [7] NOCLK */
+#define TFA_STATUS0             0x10            /* sticky: [2] OTDS(ok=1), [3] OCDS(fault=1), [4] UVDS(ok=1), [5] MANALARM, [6] TDMERR, [7] NOCLK */
 #define TFA_STATUS1             0x11            /* [6] PLLS, [7] CLKS, [13] SWS, [14] AMPS */
-#define TFA_STATUS0_FAULTS      0x009cu
+#define TFA_STATUS0_OK_MASK     0x0014u         /* OTDS | UVDS: active-low alarms (must be 1) */
+#define TFA_STATUS0_FAULT_MASK  0x00e8u         /* OCDS | MANALARM | TDMERR | NOCLK: active-high faults (must be 0) */
 #define TFA_STATUS1_READY       0x60c0u
 #define TFA_TDMSPKG_REG         0x61            /* [9:6] speaker attenuation, 1.5 dB/step */
 
@@ -714,6 +715,13 @@ static uint32_t
 tfa_le32(const uint8_t *p)
 {
 	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static bool
+tfa_status0_fault(uint16_t st0)
+{
+	return (st0 & TFA_STATUS0_OK_MASK) != TFA_STATUS0_OK_MASK ||
+	       (st0 & TFA_STATUS0_FAULT_MASK) != 0;
 }
 
 static bool
@@ -1074,7 +1082,7 @@ hakios_speaker_start(void)
 				tfa_power_down_now("TFA9874 post-start status read failed");
 				return false;
 			}
-			if (!locked || (st0 & TFA_STATUS0_FAULTS) != 0) {
+			if (!locked || tfa_status0_fault(st0)) {
 				say("speaker: TFA9874 %s FAILED to lock (STATUS0=0x%04x, STATUS1=0x%04x)\n", a->where, st0, st1);
 				tfa_power_down_now("TFA9874 did not lock or reported fault");
 				return false;
@@ -1255,7 +1263,7 @@ hakios_speaker_healthy(void)
 				tfa_power_down_now("TFA9874 STATUS0 read failed");
 				return false;
 			}
-			if ((st0 & TFA_STATUS0_FAULTS) != 0) {
+			if (tfa_status0_fault(st0)) {
 				say("speaker: TFA9874 %s fault STATUS0=0x%04x\n", a->where, st0);
 				tfa_power_down_now("TFA9874 reports fault");
 				return false;
