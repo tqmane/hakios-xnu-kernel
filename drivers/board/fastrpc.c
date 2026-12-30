@@ -490,6 +490,9 @@ frpc_call(uint32_t handle, uint32_t scalars, struct frpc_arg *args, bool kernel,
 #define FILES                   16
 static char *manifest;                  /* /fw/sensors/manifest: a path a line, relative to /fw/sensors/ */
 static uint64_t manifest_size;
+static char *reg_config;                /* persisted registry/registry/sns_reg_config (mtime lookup) */
+static uint64_t reg_config_size;
+static uint32_t stat_mtime_hits;
 
 static struct {
 	bool used, dir, is_scratch;
@@ -762,6 +765,61 @@ struct buffers {
 };
 
 static uint32_t opens, reads, writes, renames, refusals, missing;
+
+/* Look up a JSON config file's persisted mtime from sns_reg_config without assuming NUL termination. */
+static uint64_t
+reg_config_mtime(const char *theirs)
+{
+	char needle[204];
+	int nlen;
+	size_t n;
+
+	if (reg_config == NULL || reg_config_size == 0 || theirs == NULL || theirs[0] == 0) {
+		return 0;
+	}
+	nlen = snprintf(needle, sizeof(needle), "\"%s\"", theirs);
+	if (nlen <= 2 || (size_t)nlen >= sizeof(needle)) {
+		return 0;
+	}
+	n = (size_t)nlen;
+	if (reg_config_size < n) {
+		return 0;
+	}
+	for (uint64_t i = 0; i <= reg_config_size - n; i++) {
+		if (reg_config[i] != '"' || memcmp(reg_config + i, needle, n) != 0) {
+			continue;
+		}
+		const char *p = reg_config + i + n;
+		const char *end = reg_config + reg_config_size;
+		const char *close = memchr(p, '}', (size_t)(end - p));
+		static const char tag[] = "\"data\":\"";
+		const size_t tlen = sizeof(tag) - 1;
+
+		if (close != NULL) {
+			end = close;
+		}
+		while ((size_t)(end - p) >= tlen) {
+			if (p[0] == '"' && memcmp(p, tag, tlen) == 0) {
+				const char *q = p + tlen;
+				uint64_t val = 0;
+				unsigned digits = 0;
+
+				while (q < end && *q >= '0' && *q <= '9' && digits < 19) {
+					val = val * 10 + (uint64_t)(*q - '0');
+					q++;
+					digits++;
+				}
+				if (digits != 0 && q < end && *q == '"') {
+					return val;
+				}
+				break;
+			}
+			p++;
+		}
+		return 0;
+	}
+	return 0;
+}
 
 static uint32_t
 apps_open_path(const char *theirs, const char *mode, uint8_t **out)
@@ -1281,9 +1339,23 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		} else if (!scratch_is_deleted(ours) && (data = file_bytes(ours, &size)) != NULL) {
 			hakios_adsp_fw_free(data, size);
 			mode_bits = 0100444;
+			uint64_t mt = reg_config_mtime(theirs);
+
+			if (mt != 0) {
+				stat_mtime_hits++;
+				memcpy(out[0] + 64, &mt, 8);
+				memcpy(out[0] + 80, &mt, 8);
+			}
 		} else if (!scratch_is_deleted(ours) && in_manifest(ours)) {
 			size = 0;
 			mode_bits = 0100444;
+			uint64_t mt = reg_config_mtime(theirs);
+
+			if (mt != 0) {
+				stat_mtime_hits++;
+				memcpy(out[0] + 64, &mt, 8);
+				memcpy(out[0] + 80, &mt, 8);
+			}
 		} else {
 			strlcat(ours, "/", sizeof(ours));
 			if (!is_dir(ours)) {
@@ -1545,10 +1617,15 @@ frpc_thread(__unused void *parameter, __unused wait_result_t result)
 		tell("fastrpc: the DSP's channel \"fastrpcglink-apps-dsp\" is not open: the sensors' domain is not served\n");
 		goto out;
 	}
+	opens = reads = writes = renames = refusals = missing = stat_mtime_hits = 0;
 	manifest = (char *)(uintptr_t)hakios_adsp_fw_file("sensors/manifest", &manifest_size);
 	if (manifest == NULL) {
 		tell("fastrpc: no /fw/sensors/manifest in the image: the sensors' domain has no files to read\n");
 	}
+	reg_config = (char *)(uintptr_t)hakios_adsp_fw_file(
+	    "sensors/mnt/vendor/persist/sensors/registry/registry/sns_reg_config", &reg_config_size);
+	tell("fastrpc: sns_reg_config mtime cache: %s (%llu B)\n",
+	    reg_config != NULL ? "loaded" : "missing", reg_config_size);
 	lck_mtx_lock(&hakios_smmu_lock);
 	if (kmem_alloc(kernel_map, &pool, POOL_PAGES * 4096, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		pool = 0;
@@ -1660,12 +1737,19 @@ frpc_thread(__unused void *parameter, __unused wait_result_t result)
 		packed_length = pack(out_packed, NEXT_OUT, out, out_length, count_out);
 		if (calls == 1 || calls % 200 == 0) {
 			tell("fastrpc: %u calls of the DSP's served: %u files opened, %u reads, %u writes, %u renames, %u KB scratch, "
-			    "%u not here, %u refused\n", calls, opens, reads, writes, renames, scratch_total_bytes / 1024, missing, refusals);
+			    "%u mtime hits, %u not here, %u refused\n", calls, opens, reads, writes, renames,
+			    scratch_total_bytes / 1024, stat_mtime_hits, missing, refusals);
 		}
 	}
 out:
 	tell("fastrpc: the sensors' domain served for %u calls: %u files opened, %u reads, %u writes, %u renames, %u KB scratch, "
-	    "%u not here, %u refused\n", calls, opens, reads, writes, renames, scratch_total_bytes / 1024, missing, refusals);
+	    "%u mtime hits, %u not here, %u refused\n", calls, opens, reads, writes, renames,
+	    scratch_total_bytes / 1024, stat_mtime_hits, missing, refusals);
+	if (reg_config != NULL) {
+		hakios_adsp_fw_free((const uint8_t *)reg_config, reg_config_size);
+		reg_config = NULL;
+		reg_config_size = 0;
+	}
 	for (unsigned i = 0; i < FILES; i++) {
 		file_close(i);
 	}

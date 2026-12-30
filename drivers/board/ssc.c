@@ -394,9 +394,9 @@ ssc_request(uint64_t low, uint64_t high, uint32_t message, const uint8_t *body, 
 	return ssc.transport->send(ssc.port, ssc.node, ssc.peer, frame, n);
 }
 
-/* The lookup of data type TYPE: the default sensor of it; UPDATES: the hub tells again when that changes. */
+/* The lookup of data type TYPE: UPDATES: the hub tells again when that changes; DEFAULT_ONLY: default sensor only. */
 static int
-ask_lookup(const char *type, bool updates)
+ask_lookup_ex(const char *type, bool updates, bool default_only)
 {
 	uint8_t body[48];
 	struct pb p = { body, sizeof(body), 0, false };
@@ -405,8 +405,14 @@ ask_lookup(const char *type, bool updates)
 	pb_tag(&p, 2, 0);
 	pb_varint(&p, updates ? 1 : 0);
 	pb_tag(&p, 3, 0);
-	pb_varint(&p, 1);                       /* the default one only */
+	pb_varint(&p, default_only ? 1 : 0);
 	return p.overflow ? EMSGSIZE : ssc_request(SSC_LOOKUP_ID, SSC_LOOKUP_ID, MSG_LOOKUP, body, p.length);
+}
+
+static int
+ask_lookup(const char *type, bool updates)
+{
+	return ask_lookup_ex(type, updates, true);
 }
 
 static int
@@ -468,14 +474,14 @@ lookup_event(const uint8_t *data, size_t length)
 	}
 	{
 		/* (every answer said once per type and count: the probes of other types as well as ours) */
-		static struct { char type[24]; unsigned ids; } said[16];
+		static struct { char type[24]; unsigned ids; } said[32];
 		char name[24];
 		size_t k = type_length < sizeof(name) - 1 ? type_length : sizeof(name) - 1;
 		bool known = false;
 
 		memcpy(name, type != NULL ? (const char *)type : "", type != NULL ? k : 0);
 		name[type != NULL ? k : 0] = 0;
-		for (unsigned i = 0; i < 16; i++) {
+		for (unsigned i = 0; i < 32; i++) {
 			if (said[i].type[0] != 0 && strcmp(said[i].type, name) == 0) {
 				known = said[i].ids == ids;
 				said[i].ids = ids;
@@ -488,7 +494,11 @@ lookup_event(const uint8_t *data, size_t length)
 			}
 		}
 		if (!known) {
-			tell("ssc: lookup \"%s\": %u sensor(s)%s\n", name, ids, ids ? "" : " (none)");
+			if (ids != 0) {
+				tell("ssc: lookup \"%s\": %u sensor(s) (first %#llx %#llx)\n", name, ids, low, high);
+			} else {
+				tell("ssc: lookup \"%s\": 0 sensor(s) (none)\n", name);
+			}
 		}
 	}
 	for (unsigned s = 0; s < HAKIOS_MOTION_SENSORS && type != NULL; s++) {
@@ -502,6 +512,16 @@ lookup_event(const uint8_t *data, size_t length)
 			if (ids != 0) {
 				tell("ssc: the hub's %s (\"%s\"): id %#llx %#llx\n", kinds[s].name, kinds[s].type, low, high);
 			}
+		}
+	}
+	if (type != NULL && ids != 0 && type_length == 14 && memcmp("pick_up_motion", type, 14) == 0) {
+		ssc.sensor[HAKIOS_MOTION_PICKUP].lookups++;
+		if (!ssc.sensor[HAKIOS_MOTION_PICKUP].found) {
+			ssc.sensor[HAKIOS_MOTION_PICKUP].low = low;
+			ssc.sensor[HAKIOS_MOTION_PICKUP].high = high;
+			ssc.sensor[HAKIOS_MOTION_PICKUP].found = true;
+			tell("ssc: the hub's %s (\"pick_up_motion\"): id %#llx %#llx\n",
+			    kinds[HAKIOS_MOTION_PICKUP].name, low, high);
 		}
 	}
 }
@@ -932,6 +952,7 @@ static void
 ssc_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	unsigned waited, found = 0, round = 0;
+	bool diag_done = false;
 	uint64_t last_said = 0, last_lookup = 0;
 
 	for (waited = 0; waited < 1000 && ssc.peer == 0 && ssc.wanted; waited++) {
@@ -955,6 +976,23 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
 					ask_lookup(kinds[s].type, true);
 				}
 			}
+		}
+		if (round == 3 && found == 0 && !diag_done) {
+			static const char *const fw_types[] = {
+				"registry", "timer", "resampler", "devinfo", "device_mode", "power_rail",
+			};
+
+			diag_done = true;
+			tell("ssc: 0 default sensors after %u rounds; probing framework and non-default SUIDs\n", round);
+			for (unsigned i = 0; i < sizeof(fw_types) / sizeof(fw_types[0]); i++) {
+				ask_lookup_ex(fw_types[i], false, false);
+			}
+			for (unsigned s = 0; s < HAKIOS_MOTION_SENSORS; s++) {
+				if (!ssc.sensor[s].found) {
+					ask_lookup_ex(kinds[s].type, true, false);
+				}
+			}
+			ask_lookup_ex("pick_up_motion", true, false);
 		}
 		found = 0;
 		for (unsigned s = 0; s < HAKIOS_MOTION_SENSORS; s++) {
