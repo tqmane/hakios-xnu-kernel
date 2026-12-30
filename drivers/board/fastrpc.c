@@ -492,29 +492,159 @@ static char *manifest;                  /* /fw/sensors/manifest: a path a line, 
 static uint64_t manifest_size;
 
 static struct {
-	bool used, dir;
+	bool used, dir, is_scratch;
+	int scratch_idx;
 	const uint8_t *data;            /* a file's bytes, whole */
 	uint64_t size, at;              /* its size and our place in it; a directory's: the place in the manifest */
 	char path[160];                 /* a directory's, with its slash */
 } files[FILES];
 
-/* The DSP's path as ours: relative to /fw/sensors/, Android's names for the same places taken to one. */
+/* The DSP's path as ours: relative to /fw/sensors/, normalized (handling '.' and '..'), rejecting escapes above root. */
 static bool
 our_path(const char *theirs, char *ours, size_t room)
 {
 	const char *p = theirs;
+	char temp[200];
+	const char *segs[24];
+	size_t lens[24];
+	int depth = 0;
 
 	while (*p == '/') {
 		p++;
 	}
 	if (strncmp(p, "persist/", 8) == 0) {
-		snprintf(ours, room, "mnt/vendor/%s", p);
+		snprintf(temp, sizeof(temp), "mnt/vendor/%s", p);
 	} else if (strncmp(p, "system/vendor/", 14) == 0) {
-		snprintf(ours, room, "%s", p + 7);
+		snprintf(temp, sizeof(temp), "%s", p + 7);
 	} else {
-		snprintf(ours, room, "%s", p);
+		snprintf(temp, sizeof(temp), "%s", p);
 	}
-	return strnstr(ours, "..", room) == NULL;
+	for (const char *s = temp; *s != 0;) {
+		const char *slash = strchr(s, '/');
+		size_t n = slash != NULL ? (size_t)(slash - s) : strlen(s);
+
+		if (n == 0 || (n == 1 && s[0] == '.')) {
+			/* skip empty or "." */
+		} else if (n == 2 && s[0] == '.' && s[1] == '.') {
+			if (depth == 0) {
+				return false;
+			}
+			depth--;
+		} else {
+			if (depth >= 24) {
+				return false;
+			}
+			segs[depth] = s;
+			lens[depth] = n;
+			depth++;
+		}
+		if (slash == NULL) {
+			break;
+		}
+		s = slash + 1;
+	}
+	size_t pos = 0;
+
+	for (int i = 0; i < depth; i++) {
+		if (pos + (pos ? 1u : 0u) + lens[i] + 1 > room) {
+			return false;
+		}
+		if (pos != 0) {
+			ours[pos++] = '/';
+		}
+		memcpy(ours + pos, segs[i], lens[i]);
+		pos += lens[i];
+	}
+	ours[pos] = 0;
+	return true;
+}
+
+/* Volatile in-memory scratch files for DSP writes (never touches storage). */
+#define SCRATCH_FILES           8
+#define SCRATCH_CAP             (64 * 1024)
+static struct {
+	bool used, deleted;
+	char path[160];
+	uint8_t *data;
+	uint32_t size;
+} scratch[SCRATCH_FILES];
+
+static int
+scratch_find(const char *ours)
+{
+	for (int i = 0; i < SCRATCH_FILES; i++) {
+		if (scratch[i].used && !scratch[i].deleted && strcmp(scratch[i].path, ours) == 0) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+static bool
+scratch_is_deleted(const char *ours)
+{
+	for (int i = 0; i < SCRATCH_FILES; i++) {
+		if (scratch[i].used && scratch[i].deleted && strcmp(scratch[i].path, ours) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static int
+scratch_alloc(const char *ours, bool truncate)
+{
+	int idx = scratch_find(ours);
+
+	if (idx >= 0) {
+		if (truncate) {
+			scratch[idx].size = 0;
+		}
+		return idx;
+	}
+	for (int i = 0; i < SCRATCH_FILES; i++) {
+		if (scratch[i].used && scratch[i].deleted && strcmp(scratch[i].path, ours) == 0) {
+			scratch[i].deleted = false;
+			scratch[i].size = 0;
+			return i;
+		}
+	}
+	for (int i = 0; i < SCRATCH_FILES; i++) {
+		if (!scratch[i].used) {
+			if (scratch[i].data == NULL) {
+				scratch[i].data = kalloc_data(SCRATCH_CAP, Z_WAITOK | Z_ZERO);
+			}
+			if (scratch[i].data == NULL) {
+				return -1;
+			}
+			scratch[i].used = true;
+			scratch[i].deleted = false;
+			scratch[i].size = 0;
+			strlcpy(scratch[i].path, ours, sizeof(scratch[i].path));
+			return i;
+		}
+	}
+	return -1;
+}
+
+static bool
+in_manifest(const char *ours)
+{
+	size_t n = strlen(ours);
+
+	if (n == 0 || manifest == NULL) {
+		return false;
+	}
+	for (const char *line = manifest; line < manifest + manifest_size;) {
+		const char *end = memchr(line, '\n', (size_t)(manifest + manifest_size - line));
+		size_t len = (size_t)((end != NULL ? end : manifest + manifest_size) - line);
+
+		if (len == n && memcmp(line, ours, n) == 0) {
+			return true;
+		}
+		line = end != NULL ? end + 1 : manifest + manifest_size;
+	}
+	return false;
 }
 
 static int
@@ -559,7 +689,7 @@ file_close(uint32_t fd)
 	if (fd >= FILES || !files[fd].used) {
 		return;
 	}
-	if (files[fd].data != NULL) {
+	if (!files[fd].is_scratch && files[fd].data != NULL) {
 		hakios_adsp_fw_free(files[fd].data, files[fd].size);
 	}
 	bzero(&files[fd], sizeof(files[fd]));
@@ -575,7 +705,97 @@ struct buffers {
 	} b[MAX_ARGS];
 };
 
-static uint32_t opens, reads, refusals, missing;
+static uint32_t opens, reads, writes, refusals, missing;
+
+static uint32_t
+apps_open_path(const char *theirs, const char *mode, uint8_t **out)
+{
+	char ours[200];
+	bool want_write = (mode[0] == 'w' || mode[0] == 'a' || strchr(mode, '+') != NULL);
+	int slot, si;
+
+	if (!our_path(theirs, ours, sizeof(ours)) || (slot = file_slot()) < 0) {
+		return AEE_EFAILED;
+	}
+	if (want_write) {
+		bool truncate = (mode[0] == 'w');
+		bool existed = !truncate && (scratch_find(ours) >= 0);
+
+		si = scratch_alloc(ours, truncate);
+		if (si < 0) {
+			refusals++;
+			tell("fastrpc: no RAM scratch slot for \"%s\" (\"%s\")\n", theirs, mode);
+			return AEE_ENOMEMORY;
+		}
+		if (!truncate && !existed) {
+			uint64_t fsz = 0;
+			const uint8_t *fd_bytes = file_bytes(ours, &fsz);
+
+			if (fd_bytes != NULL) {
+				uint32_t cp = (uint32_t)MIN(fsz, (uint64_t)SCRATCH_CAP);
+
+				memcpy(scratch[si].data, fd_bytes, cp);
+				scratch[si].size = cp;
+				hakios_adsp_fw_free(fd_bytes, fsz);
+			}
+		}
+		files[slot].used = true;
+		files[slot].is_scratch = true;
+		files[slot].scratch_idx = si;
+		files[slot].data = scratch[si].data;
+		files[slot].size = scratch[si].size;
+		files[slot].at = (mode[0] == 'a') ? scratch[si].size : 0;
+		{
+			uint32_t fd = (uint32_t)slot;
+			memcpy(out[0], &fd, 4);
+		}
+		if (writes < 16) {
+			tell("fastrpc: opened \"%s\" (\"%s\") in volatile RAM scratch %d\n", theirs, mode, si);
+		}
+		return 0;
+	}
+	if ((si = scratch_find(ours)) >= 0) {
+		files[slot].used = true;
+		files[slot].is_scratch = true;
+		files[slot].scratch_idx = si;
+		files[slot].data = scratch[si].data;
+		files[slot].size = scratch[si].size;
+		files[slot].at = 0;
+		{
+			uint32_t fd = (uint32_t)slot;
+			memcpy(out[0], &fd, 4);
+		}
+		return 0;
+	}
+	if (scratch_is_deleted(ours)) {
+		return AEE_EFAILED;
+	}
+	files[slot].data = file_bytes(ours, &files[slot].size);
+	if (files[slot].data == NULL) {
+		if (in_manifest(ours)) {
+			files[slot].used = true;
+			files[slot].data = NULL;
+			files[slot].size = 0;
+			files[slot].at = 0;
+			{
+				uint32_t fd = (uint32_t)slot;
+				memcpy(out[0], &fd, 4);
+			}
+			return 0;
+		}
+		if (missing++ < 24) {
+			tell("fastrpc: the DSP opens \"%s\": not here\n", theirs);
+		}
+		return AEE_EFAILED;
+	}
+	files[slot].used = true;
+	files[slot].at = 0;
+	{
+		uint32_t fd = (uint32_t)slot;
+		memcpy(out[0], &fd, 4);
+	}
+	return 0;
+}
 
 static uint32_t
 word(const struct buffers *in, uint32_t at)
@@ -637,7 +857,15 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 	int slot;
 
 	switch (method) {
+	case 0: {       /* fopen: name, mode -> fd */
+		if (!string_arg(in, 1, theirs, sizeof(theirs)) || !string_arg(in, 2, mode, sizeof(mode)) || out_length[0] < 4) {
+			return AEE_EBADPARM;
+		}
+		opens++;
+		return apps_open_path(theirs, mode, out);
+	}
 	case 2:         /* fflush */
+	case 23:        /* fsync */
 		return 0;
 	case 3:         /* fclose */
 		file_close(word(in, 0));
@@ -649,13 +877,63 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		if (fd >= FILES || !files[fd].used || files[fd].dir || out_length[0] < 8 || out_length[1] < size) {
 			return AEE_EBADPARM;
 		}
+		if (files[fd].is_scratch) {
+			files[fd].size = scratch[files[fd].scratch_idx].size;
+		}
 		n = files[fd].at >= files[fd].size ? 0 : (uint32_t)MIN((uint64_t)size, files[fd].size - files[fd].at);
-		memcpy(out[1], files[fd].data + files[fd].at, n);
+		if (n != 0 && files[fd].data != NULL) {
+			memcpy(out[1], files[fd].data + files[fd].at, n);
+		}
 		files[fd].at += n;
 		memcpy(out[0], &n, 4);
 		n = n < size;
 		memcpy(out[0] + 4, &n, 4);
 		reads++;
+		return 0;
+	}
+	case 5: {       /* fwrite: {fd, len}, bytes -> {written, eof} */
+		uint32_t n = 0, eof = 0;
+
+		fd = word(in, 0);
+		if (fd >= FILES || !files[fd].used || files[fd].dir || !files[fd].is_scratch || in->n < 2 || out_length[0] < 8) {
+			return AEE_EBADPARM;
+		}
+		int si = files[fd].scratch_idx;
+
+		n = in->b[1].length;
+		if (files[fd].at >= SCRATCH_CAP) {
+			n = 0;
+			eof = 1;
+		} else {
+			uint32_t room = SCRATCH_CAP - (uint32_t)files[fd].at;
+
+			if (n > room) {
+				n = room;
+				eof = 1;
+			}
+			if (n != 0) {
+				memcpy(scratch[si].data + files[fd].at, in->b[1].data, n);
+				files[fd].at += n;
+				if (files[fd].at > scratch[si].size) {
+					scratch[si].size = (uint32_t)files[fd].at;
+				}
+				files[fd].size = scratch[si].size;
+			}
+		}
+		memcpy(out[0], &n, 4);
+		memcpy(out[0] + 4, &eof, 4);
+		writes++;
+		return 0;
+	}
+	case 8: {       /* ftell: {fd} -> {pos} */
+		uint32_t pos;
+
+		fd = word(in, 0);
+		if (fd >= FILES || !files[fd].used || files[fd].dir || out_length[0] < 4) {
+			return AEE_EBADPARM;
+		}
+		pos = (uint32_t)files[fd].at;
+		memcpy(out[0], &pos, 4);
 		return 0;
 	}
 	case 9: {       /* fseek: {fd, offset, whence} */
@@ -667,11 +945,39 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		if (fd >= FILES || !files[fd].used || files[fd].dir) {
 			return AEE_EBADPARM;
 		}
+		if (files[fd].is_scratch) {
+			files[fd].size = scratch[files[fd].scratch_idx].size;
+		}
 		to = (whence == 0 ? 0 : whence == 1 ? (int64_t)files[fd].at : (int64_t)files[fd].size) + offset;
 		if (to < 0 || whence > 2) {
 			return AEE_EBADPARM;
 		}
 		files[fd].at = (uint64_t)to;
+		return 0;
+	}
+	case 10: {      /* flen: {fd} -> {u64 len} */
+		uint64_t len;
+
+		fd = word(in, 0);
+		if (fd >= FILES || !files[fd].used || files[fd].dir || out_length[0] < 8) {
+			return AEE_EBADPARM;
+		}
+		if (files[fd].is_scratch) {
+			files[fd].size = scratch[files[fd].scratch_idx].size;
+		}
+		len = files[fd].size;
+		memcpy(out[0], &len, 8);
+		return 0;
+	}
+	case 12: {      /* feof: {fd} -> {eof} */
+		uint32_t eof;
+
+		fd = word(in, 0);
+		if (fd >= FILES || !files[fd].used || files[fd].dir || out_length[0] < 4) {
+			return AEE_EBADPARM;
+		}
+		eof = files[fd].at >= files[fd].size ? 1 : 0;
+		memcpy(out[0], &eof, 4);
 		return 0;
 	}
 	case 19: {      /* fopen_with_env: the variable, the delimiter, the name, the mode -> fd */
@@ -682,35 +988,58 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 			return AEE_EBADPARM;
 		}
 		opens++;
-		if (mode[0] == 'w' || mode[0] == 'a' || strchr(mode, '+') != NULL) {
-			refusals++;
-			tell("fastrpc: the DSP opens \"%s\" to write (\"%s\"): refused, files are read only here\n", theirs, mode);
-			return AEE_EUNSUPPORTED;
-		}
 		if (theirs[0] != '/') {
-			/* (a name on a search path: the DSP's libraries, ADSP_LIBRARY_PATH, or the audio's, ADSP_AVS_CFG_PATH) */
 			char joined[200];
 
 			snprintf(joined, sizeof(joined), "%s%s", strcmp(variable, "ADSP_AVS_CFG_PATH") == 0 ? "/vendor/etc/acdbdata/" :
 			    "/usr/lib/qcom/adsp/", theirs);
 			strlcpy(theirs, joined, sizeof(theirs));
 		}
-		if (!our_path(theirs, ours, sizeof(ours)) || (slot = file_slot()) < 0) {
-			return AEE_EFAILED;
+		return apps_open_path(theirs, mode, out);
+	}
+	case 22: {      /* fileExists: path -> bool */
+		uint32_t exists = 0;
+
+		if (!string_arg(in, 1, theirs, sizeof(theirs)) || out_length[0] < 4) {
+			return AEE_EBADPARM;
 		}
-		files[slot].data = file_bytes(ours, &files[slot].size);
-		if (files[slot].data == NULL) {
-			if (missing++ < 24) {
-				tell("fastrpc: the DSP opens \"%s\": not here\n", theirs);
+		if (our_path(theirs, ours, sizeof(ours))) {
+			if (scratch_find(ours) >= 0) {
+				exists = 1;
+			} else if (!scratch_is_deleted(ours)) {
+				uint64_t sz = 0;
+				const uint8_t *d = file_bytes(ours, &sz);
+
+				if (d != NULL) {
+					hakios_adsp_fw_free(d, sz);
+					exists = 1;
+				} else if (in_manifest(ours)) {
+					exists = 1;
+				}
 			}
-			return AEE_EFAILED;
 		}
-		files[slot].used = true;
-		files[slot].at = 0;
-		fd = (uint32_t)slot;
-		memcpy(out[0], &fd, 4);
+		memcpy(out[0], &exists, 4);
 		return 0;
 	}
+	case 24: {      /* fremove: path */
+		if (!string_arg(in, 1, theirs, sizeof(theirs)) || !our_path(theirs, ours, sizeof(ours))) {
+			return AEE_EBADPARM;
+		}
+		int si = scratch_find(ours);
+
+		if (si >= 0) {
+			scratch[si].deleted = true;
+			scratch[si].size = 0;
+		} else if (in_manifest(ours)) {
+			si = scratch_alloc(ours, true);
+			if (si >= 0) {
+				scratch[si].deleted = true;
+			}
+		}
+		return 0;
+	}
+	case 29:        /* mkdir (volatile no-op) */
+		return 0;
 	case 26: {      /* opendir: the name -> a directory (u64) */
 		uint64_t dir;
 
@@ -802,6 +1131,7 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		uint64_t size = 0;
 		const uint8_t *data;
 		uint32_t mode_bits;
+		int si;
 
 		if (!string_arg(in, 1, theirs, sizeof(theirs)) || out_length[0] < 96) {
 			return AEE_EBADPARM;
@@ -816,8 +1146,14 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 			return AEE_EFAILED;
 		}
 		bzero(out[0], 96);
-		if ((data = file_bytes(ours, &size)) != NULL) {
+		if ((si = scratch_find(ours)) >= 0) {
+			size = scratch[si].size;
+			mode_bits = 0100644;
+		} else if (!scratch_is_deleted(ours) && (data = file_bytes(ours, &size)) != NULL) {
 			hakios_adsp_fw_free(data, size);
+			mode_bits = 0100444;
+		} else if (!scratch_is_deleted(ours) && in_manifest(ours)) {
+			size = 0;
 			mode_bits = 0100444;
 		} else {
 			strlcat(ours, "/", sizeof(ours));
@@ -834,6 +1170,38 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		memcpy(out[0] + 28, &mode_bits, 4);
 		memcpy(out[0] + 40, &size, 8);
 		return 0;
+	}
+	case 32: {      /* ftrunc: {fd, offset} */
+		uint32_t offset = word(in, 4);
+
+		fd = word(in, 0);
+		if (fd >= FILES || !files[fd].used || !files[fd].is_scratch || offset > SCRATCH_CAP) {
+			return AEE_EBADPARM;
+		}
+		scratch[files[fd].scratch_idx].size = offset;
+		files[fd].size = offset;
+		return 0;
+	}
+	case 33: {      /* frename: oldname, newname */
+		char new_theirs[200], new_ours[200];
+
+		if (!string_arg(in, 1, theirs, sizeof(theirs)) || !string_arg(in, 2, new_theirs, sizeof(new_theirs)) ||
+		    !our_path(theirs, ours, sizeof(ours)) || !our_path(new_theirs, new_ours, sizeof(new_ours))) {
+			return AEE_EBADPARM;
+		}
+		int src = scratch_find(ours);
+
+		if (src >= 0) {
+			int dst = scratch_find(new_ours);
+
+			if (dst >= 0 && dst != src) {
+				scratch[dst].deleted = true;
+				scratch[dst].size = 0;
+			}
+			strlcpy(scratch[src].path, new_ours, sizeof(scratch[src].path));
+			return 0;
+		}
+		return AEE_EFAILED;
 	}
 	default:
 		if (refusals++ < 16) {
@@ -973,9 +1341,11 @@ out_sizes(uint32_t handle, uint32_t method, const struct buffers *in, uint32_t c
 	} else if (handle == 1 && method == 4 && count == 2) {  /* fread: {read, eof}, the bytes */
 		sizes[0] = 8;
 		sizes[1] = word(in, 4);
-	} else if (handle == 1 && (method == 19) && count == 1) {
+	} else if (handle == 1 && method == 5 && count == 1) {  /* fwrite: {written, eof} */
+		sizes[0] = 8;
+	} else if (handle == 1 && (method == 0 || method == 8 || method == 12 || method == 19 || method == 22) && count == 1) {
 		sizes[0] = 4;
-	} else if (handle == 1 && method == 26 && count == 1) {
+	} else if (handle == 1 && (method == 10 || method == 26) && count == 1) {
 		sizes[0] = 8;
 	} else if (handle == 1 && method == 28 && count == 1) {
 		sizes[0] = 264;
@@ -989,7 +1359,7 @@ out_sizes(uint32_t handle, uint32_t method, const struct buffers *in, uint32_t c
 	return sizes[1] <= 64 * 1024;
 }
 
-#define NEXT_IN                 4096            /* the most of the DSP's input buffers one call of its brings */
+#define NEXT_IN                 (68 * 1024)     /* the most of the DSP's input buffers one call of its brings */
 #define NEXT_OUT                (68 * 1024)     /* the most our answer's output buffers take, packed */
 
 static void
