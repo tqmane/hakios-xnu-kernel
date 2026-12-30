@@ -73,10 +73,15 @@ struct isp {
 	float           digital;        /* more gain, for what AE cannot reach with the sensor's */
 	float           zoom;           /* the picture is the middle 1/zoom of the sensor each way (1: the whole of it) */
 	bool            turned;         /* the picture turned half round (a sensor mounted the other way up) */
+	bool            bt709;          /* true: BT.709 NV12 coefficients; false: BT.601 (CoreVideo 420f/420v) */
+	bool            chroma_nr;      /* true: edge-preserving 3-tap chroma smoothing for still captures */
+	uint8_t         antibanding_hz; /* 0: off, 50 or 60: snap AE exposure to half-period multiples */
+	int             black[4];       /* per-site 10-bit black levels; all 0 uses f->black (or 64) */
 	float           ccm[3][3];      /* the colour matrix, camera RGB (white balanced) to linear sRGB; rows sum to 1 */
 	struct isp_lsc  lsc;
-	uint8_t         gamma[4096];    /* linear (959 above black is 3836) to 8 bits, sRGB's curve */
+	uint8_t         gamma[4096];    /* linear (959 above black is 3836) to 8 bits, sRGB's curve + highlight roll-off */
 	uint32_t        asked_lines, asked_gain, asked_frame_lines;     /* what AE asked for last */
+	uint64_t        asked_seq;      /* frame sequence when AE last sent a command */
 	bool            asked;
 	uint32_t        max_frame_lines;        /* the longest frame AE may ask for (0: twice the shortest) */
 	struct isp_tuning *tuning;              /* isp_load_tuning()'s, or none */
@@ -134,6 +139,8 @@ void isp_render_full_nv12(const struct isp *isp, const struct hakios_camera_fram
  */
 bool isp_lsc_from_flat(struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, float *min_ratio);
 void isp_set_ccm(struct isp *isp, const float m[9]);
+/* custom 257-point tone/gamma curve (0.0..1.0); NULL restores sRGB + highlight roll-off */
+void isp_set_tone_curve(struct isp *isp, const float curve257[257]);
 /* the tuning in PATH (components/camera/tools/camtuning.py's) in place of the one there was: false, and none, if it is not one */
 bool isp_load_tuning(struct isp *isp, const char *path);
 /* the colour matrix and lens shading for a scene of this lux index and colour temperature, from the tuning */

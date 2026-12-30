@@ -55,7 +55,9 @@ def symbols(data):
 
 def module(syms, name, floats):
     """[(lux from, lux to, [(cct from, cct to, values)])] of the module's first tree, without the flash"""
-    led = next(v for n, v in syms.values() if n == 'mod_%s_led_idx_data' % name)
+    led = next((v for n, v in syms.values() if n == 'mod_%s_led_idx_data' % name), None)
+    if led is None:
+        return None
     _, regions, sid = next(e for e in struct.iter_unpack('<3I', led) if e[0] == 0)
     out = []
     for i in range(regions):
@@ -65,7 +67,15 @@ def module(syms, name, floats):
         ranges = []
         for j in range(n):
             v = struct.unpack_from('<%df' % (2 + floats), cct, size * j)
-            ranges.append((v[0], v[1], v[2:]))
+            vals = list(v[2:])
+            if name == 'cc13' and len(vals) == 9:
+                for row in range(3):
+                    s = vals[row * 3] + vals[row * 3 + 1] + vals[row * 3 + 2]
+                    if 0.5 <= s <= 1.5 and abs(s - 1.0) > 0.005:
+                        vals[row * 3] /= s
+                        vals[row * 3 + 1] /= s
+                        vals[row * 3 + 2] /= s
+            ranges.append((v[0], v[1], tuple(vals)))
         out.append((lux_from, lux_to, ranges))
     return out
 
@@ -94,10 +104,18 @@ def main():
         sys.exit('camtuning.py: not a tuning file of the kind known here')
     syms = symbols(data)
     ccm = module(syms, 'cc13', 9)
+    if ccm is None:
+        sys.exit('camtuning.py: no cc13 module')
     lsc = module(syms, 'lsc34', 4 * GRID)
+    lsc_name = 'lsc34'
+    if lsc is None:
+        lsc = module(syms, 'lsc40', 4 * GRID)
+        lsc_name = 'lsc40'
+    if lsc is None:
+        sys.exit('camtuning.py: neither lsc34 nor lsc40 module found')
     refs = references(syms)
 
-    for what, tree in (('colour matrix', ccm), ('lens shading', lsc)):
+    for what, tree in (('colour matrix', ccm), (f'lens shading ({lsc_name})', lsc)):
         for lux_from, lux_to, ranges in tree:
             for cct_from, cct_to, v in ranges:
                 if what == 'colour matrix':

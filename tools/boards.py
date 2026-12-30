@@ -125,11 +125,17 @@ SUPPLY = re.compile(r'ldo([1-7]) (\d{3,4})mV|gpio(\d{1,3}) (\d{3,4})mV (\d{1,4})
 FOCUS_SUPPLY = re.compile(r'([a-z]{3,4}[a-z]?[0-9]{1,2}) (\d{3,4})mV')
 # the sensor chips the camera driver knows (board/camera.c, chips[]: their registers, colour order and gains)
 CAMERA_CHIPS = ('OV02B10', 'S5KHM2SD', 'OV16A1Q', 'S5K4H7', 'IMX789', 'IMX766', 'OV08A10', 'IMX471')
+CAMERA_FOCUS_MOTORS = {'dw9800': 1, 'ak7377': 2, 'lc898229': 3, 'ak7375c': 4, 'imx766-auto': 5}
+CAMERA_OIS_KINDS = {'lc898128': 1, 'lc898124': 2}
 CAMERA_SENSOR = {'name': (str, True), 'chip': (CAMERA_CHIPS, True), 'cci': ([int], True), 'pins': ([int], True),
                  'reset': (int, True), 'mclk': (int, True), 'mclk_pin': (int, True), 'csiphy': (int, True),
                  'vana': (SUPPLY, False), 'vdig': (SUPPLY, False), 'vio': (SUPPLY, False),
                  'vaf': (SUPPLY, False), 'vcust1': (SUPPLY, False),
-                 'focus_motor': (('dw9800',), False), 'focus_supply': (FOCUS_SUPPLY, False), 'upside_down': (bool, False)}
+                 'focus_motor': (tuple(CAMERA_FOCUS_MOTORS), False), 'focus_addr': (int, False),
+                 'focus_supply': (FOCUS_SUPPLY, False), 'eeprom_addr': (int, False),
+                 'ois': (tuple(CAMERA_OIS_KINDS), False), 'ois_addr': (int, False),
+                 'ois_pins': ([int], False), 'ois_gpio': (int, False), 'ois_ldo': (int, False),
+                 'upside_down': (bool, False)}
 CAMERA_SENSORS_MOST = 4         # (struct hakios_board's room)
 BOARD_SCHEMA = {
     '': {'name': (str, True), 'description': (str, True), 'soc': (str, True), 'features': ([str], True)},
@@ -178,7 +184,8 @@ BOARD_SCHEMA = {
             'alt_model': (str, False), 'alt_bins': ([int], False)},
     'mic': {'codec_reset': (int, True)},
     'camera': {'pmic_pins': ([int], True), 'pmic_reset': (int, True), 'sensors': ([CAMERA_SENSOR], True), 'test_sensor': (str, False),
-               'darwin_sensor': (str, False), 'darwin_front': (str, False)},
+               'darwin_sensor': (str, False), 'darwin_front': (str, False),
+               'darwin_ultrawide': (str, False), 'darwin_tele': (str, False)},
     'screen': {'statusbar_leading_shift': (int, True), 'flip_region': (int, False)},
     'wifi': {'radio_model': (int, True), 'early_pool_mb': (int, False), 'dsp_memory': (int, False),
              'board_data': (str, False), 'regdb': (str, False),
@@ -587,10 +594,24 @@ def camera_problems(where, cameras, problems):
                 switches.append(sup[3])
             elif sup[0] == 3 and not (0x100 <= sup[3] <= 0xfff and (sup[3] & 0xff) >= 0x88):
                 problems.add(at, f'{key} pgpio {sup[3]:#x}: invalid SPMI PPID')
+        if 'focus_addr' in sensor and not 0 < sensor['focus_addr'] <= 0x7f:
+            problems.add(at, f'focus_addr = {sensor["focus_addr"]:#x}: 7-bit I2C address, 1 to 0x7f')
+        if 'eeprom_addr' in sensor and not 0 < sensor['eeprom_addr'] <= 0x7f:
+            problems.add(at, f'eeprom_addr = {sensor["eeprom_addr"]:#x}: 7-bit I2C address, 1 to 0x7f')
+        if 'ois' in sensor:
+            opins = sensor.get('ois_pins', [])
+            if len(opins) != 2 or opins[0] == opins[1] or any(not 0 <= pin <= 255 for pin in opins):
+                problems.add(at, 'ois_pins are OIS cross-CCI SDA and SCL: two distinct pins, 0 to 255')
+            if not 0 < sensor.get('ois_addr', 0) <= 0x7f:
+                problems.add(at, 'ois requires ois_addr: 7-bit I2C address, 1 to 0x7f')
+            if 'ois_gpio' in sensor and not 0 <= sensor['ois_gpio'] <= 255:
+                problems.add(at, f'ois_gpio = {sensor["ois_gpio"]}: TLMM pin, 0 to 255')
+            if 'ois_ldo' in sensor and not 1 <= sensor['ois_ldo'] <= 7:
+                problems.add(at, f'ois_ldo = {sensor["ois_ldo"]}: PM8008i LDO number, 1 to 7')
         wires = list(sensor['pins']) + [sensor['reset'], sensor['mclk_pin']] + switches
         if any(not 0 <= pin <= 255 for pin in wires) or len(set(wires)) != len(wires):
             problems.add(at, 'its pins (the bus\'s two, reset, mclk_pin, a supply\'s switch) are different pins of the SoC, 0 to 255')
-    for key in ('test_sensor', 'darwin_sensor', 'darwin_front'):
+    for key in ('test_sensor', 'darwin_sensor', 'darwin_front', 'darwin_ultrawide', 'darwin_tele'):
         if key in cameras and cameras[key] not in names:
             problems.add(where, f'{key} = {cameras[key]!r}: the name of one of its sensors ({", ".join(names)})')
 
@@ -1253,7 +1274,9 @@ def table_text(socs, boards):
                     f'.sensor_count = {len(names)},',
                     f'\t\t\t.test_sensor = {names.index(cameras.get("test_sensor", names[0]))}, '
                     f'.darwin_sensor = {names.index(cameras.get("darwin_sensor", names[0]))}, '
-                    f'.darwin_front = {names.index(cameras["darwin_front"]) if "darwin_front" in cameras else "0xff"},',
+                    f'.darwin_front = {names.index(cameras["darwin_front"]) if "darwin_front" in cameras else "0xff"}, '
+                    f'.darwin_ultrawide = {names.index(cameras["darwin_ultrawide"]) if "darwin_ultrawide" in cameras else "0xff"}, '
+                    f'.darwin_tele = {names.index(cameras["darwin_tele"]) if "darwin_tele" in cameras else "0xff"},',
                     '\t\t\t.sensors = {']
             for sensor in cameras['sensors']:
                 supplies = ', '.join(
@@ -1261,11 +1284,19 @@ def table_text(socs, boards):
                     for key in ('vana', 'vdig', 'vio', 'vaf', 'vcust1')
                     for sup in (supply_of(sensor.get(key)),)
                 )
+                fm_id = CAMERA_FOCUS_MOTORS[sensor['focus_motor']] if 'focus_motor' in sensor else 0
+                ois_id = CAMERA_OIS_KINDS[sensor['ois']] if 'ois' in sensor else 0
+                ois_pins = sensor.get('ois_pins', [0, 0])
                 out += [f'\t\t\t\t{{ .name = {c_string(sensor["name"])}, .chip = {c_string(sensor["chip"])}, '
                         f'.cci = {sensor["cci"][0]}, .cci_master = {sensor["cci"][1]}, '
                         f'.sda = {sensor["pins"][0]}, .scl = {sensor["pins"][1]}, .reset = {sensor["reset"]},',
                         f'\t\t\t\t  .mclk = {sensor["mclk"]}, .mclk_pin = {sensor["mclk_pin"]}, .csiphy = {sensor["csiphy"]}, '
-                        f'.focus_motor = {int("focus_motor" in sensor)}, .upside_down = {int(sensor.get("upside_down", False))}, '
+                        f'.focus_motor = {fm_id}, .focus_addr = {sensor.get("focus_addr", 0):#x}, '
+                        f'.eeprom_addr = {sensor.get("eeprom_addr", 0):#x}, '
+                        f'.ois_kind = {ois_id}, .ois_addr = {sensor.get("ois_addr", 0):#x}, '
+                        f'.ois_sda = {ois_pins[0]}, .ois_scl = {ois_pins[1]}, '
+                        f'.ois_ldo = {sensor.get("ois_ldo", 0)}, .ois_gpio = {sensor.get("ois_gpio", -1)}, '
+                        f'.upside_down = {int(sensor.get("upside_down", False))}, '
                         f'.focus_supply = {c_string(FOCUS_SUPPLY.fullmatch(sensor["focus_supply"])[1] if "focus_supply" in sensor else "")}, '
                         f'.focus_mv = {FOCUS_SUPPLY.fullmatch(sensor["focus_supply"])[2] if "focus_supply" in sensor else 0},',
                         f'\t\t\t\t  {supplies} }},']

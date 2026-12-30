@@ -20,6 +20,7 @@
  *   over the square root of 2), the fixed pattern (what is left of the two frames' mean), the rows'
  *   noise (how much whole lines move together); for one sensor or all of them.
  */
+#include <ctype.h>
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -324,7 +325,7 @@ full_piece(void *context, size_t i)
 static float ccm[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
 
 static int
-raw(int frames, bool ae, bool awb, bool keep_raw, bool full, int sensor)
+raw(int frames, bool ae, bool awb, bool keep_raw, bool full, int sensor, bool use_isp, int focus_pos)
 {
 	struct hakios_camera_frame head, *f;
 	struct isp isp;
@@ -332,6 +333,7 @@ raw(int frames, bool ae, bool awb, bool keep_raw, bool full, int sensor)
 	uint64_t started = mach_absolute_time(), previous = 0, first_seq = 0;
 	size_t bytes;
 	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), got = 0, failures = 0;
+	bool tuned = false;
 	ssize_t n;
 
 	if (device < 0) {
@@ -347,10 +349,16 @@ raw(int frames, bool ae, bool awb, bool keep_raw, bool full, int sensor)
 		perror("camera_test: the first frame's header");
 		return 1;
 	}
-	printf("camera_test: the first frame after %.0f ms: %ux%u, stride %u, Bayer %u, black %u, %u lines of %u ns a frame "
-	    "(%.2f frames/s at the shortest), exposure %u lines, gain %u (%u is 1x)\n", ms_since(started), head.width, head.height,
-	    head.stride, head.bayer, head.black, head.frame_lines_min, head.line_ns, 1e9 / ((double)head.frame_lines_min * head.line_ns),
-	    head.exposure_lines, head.gain, head.gain_unity);
+	printf("camera_test: the first frame after %.0f ms: sensor %u (%.12s) %ux%u, stride %u, Bayer %u, black %u, %u lines of %u ns a frame "
+	    "(%.2f frames/s at the shortest), exposure %u lines, gain %u (%u is 1x, max %u), focus %u\n", ms_since(started),
+	    head.sensor, head.chip, head.width, head.height, head.stride, head.bayer, head.black, head.frame_lines_min, head.line_ns,
+	    1e9 / ((double)head.frame_lines_min * head.line_ns), head.exposure_lines, head.gain, head.gain_unity, head.gain_max, head.focus);
+	if (focus_pos >= 0) {
+		struct hakios_camera_command fc = { .command = HAKIOS_CAMERA_FOCUS, .a = (uint32_t)focus_pos };
+
+		(void)write(device, &fc, sizeof(fc));
+		printf("camera_test: focus requested -> %d\n", focus_pos);
+	}
 	bytes = sizeof(head) + (size_t)head.stride * head.height;
 	f = malloc(bytes);
 	if (f == NULL) {
@@ -360,6 +368,22 @@ raw(int frames, bool ae, bool awb, bool keep_raw, bool full, int sensor)
 	}
 	isp_init(&isp);
 	isp_set_ccm(&isp, ccm);
+	if (use_isp) {
+		char chip_l[sizeof(head.chip) + 1] = "", path[96];
+
+		for (size_t i = 0; i < sizeof(head.chip) && head.chip[i] != '\0'; i++) {
+			chip_l[i] = (char)tolower((unsigned char)head.chip[i]);
+		}
+		snprintf(path, sizeof(path), "/hakios/fw/camera-%s.isp", chip_l);
+		if (isp_load_tuning(&isp, path)) {
+			tuned = true;
+			printf("camera_test: loaded tuning %s (%u ccm lights, %u lsc lights, %u refs)\n",
+			    path, isp.tuning->ccm.lights, isp.tuning->lsc.lights, isp.tuning->refs);
+		} else {
+			printf("camera_test: no tuning at %s (identity CCM, LSC off)\n", path);
+		}
+	}
+	float lux = -1, cct = -1;
 	while (got < frames && failures < 5) {
 		struct hakios_camera_command c;
 		uint64_t t0 = mach_absolute_time();
@@ -379,15 +403,30 @@ raw(int frames, bool ae, bool awb, bool keep_raw, bool full, int sensor)
 		if (awb) {
 			isp_awb(&isp, &s);
 		}
+		if (tuned) {
+			double exp_s = f->exposure_lines * (double)f->line_ns / 1e9 * f->gain / f->gain_unity * isp.digital;
+			float cur_lux = (float)(197 + 46 * log2(exp_s > 1e-6 ? exp_s / 0.0333 : 1e-6 / 0.0333));
+			float cur_cct = isp_cct(&isp);
+
+			if (cur_cct <= 0) {
+				cur_cct = 5000;
+			}
+			lux = lux < 0 ? cur_lux : lux * 0.9f + cur_lux * 0.1f;
+			cct = cct < 0 ? cur_cct : cct * 0.9f + cur_cct * 0.1f;
+			isp_tune(&isp, lux, cct);
+		}
 		if (ae && isp_ae(&isp, f, &s, &c) && write(device, &c, sizeof(c)) != (ssize_t)sizeof(c)) {
 			perror("camera_test: the exposure");
 		}
-		if (got <= 3 || got % 15 == 0) {
+		if (got <= 3 || got % 15 == 0 || got == frames) {
+			float lv = 0, sh = isp_sharpness(f, raw, 0.3f, 0.3f, 0.7f, 0.7f, &lv);
+
 			printf("camera_test: frame %llu (%d read): %.1f ms after the last, read in %.1f ms; exposure %.2f ms (%u lines), gain "
-			    "%.2fx, digital %.2fx, frame %.1f ms; R %.1f G %.1f B %.1f above black, 1 %% above %.0f; wb %.2f %.2f\n",
+			    "%.2fx, digital %.2fx, frame %.1f ms; R %.1f G %.1f B %.1f above black, 1 %% above %.0f; wb %.2f %.2f; lux %.0f cct %.0f; focus %u sharp %.4f\n",
 			    f->sequence, got, previous ? ticks_ms(f->time - previous) : 0.0, read_ms,
 			    f->exposure_lines * (double)f->line_ns / 1e6, f->exposure_lines, (double)f->gain / f->gain_unity, isp.digital,
-			    f->frame_lines * (double)f->line_ns / 1e6, s.mean[0], s.mean[1], s.mean[2], s.bright, isp.wb[0], isp.wb[2]);
+			    f->frame_lines * (double)f->line_ns / 1e6, s.mean[0], s.mean[1], s.mean[2], s.bright, isp.wb[0], isp.wb[2],
+			    lux, cct, f->focus, sh);
 		}
 		previous = f->time;
 	}
@@ -455,12 +494,13 @@ main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	if (argc >= 2 && strcmp(argv[1], "raw") == 0) {
-		bool ae = true, awb = true, keep_raw = false, full = false;
-		int sensor = -1;
+		bool ae = true, awb = true, keep_raw = false, full = false, use_isp = true;
+		int sensor = -1, focus_pos = -1;
 
 		for (int i = 3; i < argc; i++) {
 			ae = ae && strcmp(argv[i], "noae") != 0;
 			awb = awb && strcmp(argv[i], "noawb") != 0;
+			use_isp = use_isp && strcmp(argv[i], "noisp") != 0;
 			keep_raw = keep_raw || strcmp(argv[i], "keepraw") == 0;
 			full = full || strcmp(argv[i], "full") == 0;
 			if (strcmp(argv[i], "ccm") == 0 && i + 1 < argc) {
@@ -477,8 +517,11 @@ main(int argc, char **argv)
 			if (strcmp(argv[i], "sensor") == 0 && i + 1 < argc) {
 				sensor = atoi(argv[++i]);
 			}
+			if (strcmp(argv[i], "focus") == 0 && i + 1 < argc) {
+				focus_pos = atoi(argv[++i]);
+			}
 		}
-		return raw(argc >= 3 ? atoi(argv[2]) : 150, ae, awb, keep_raw, full, sensor);
+		return raw(argc >= 3 ? atoi(argv[2]) : 150, ae, awb, keep_raw, full, sensor, use_isp, focus_pos);
 	}
 	if (argc >= 2 && strcmp(argv[1], "noise") == 0) {
 		return noise(argc >= 3 ? argv[2] : "all");
@@ -486,6 +529,6 @@ main(int argc, char **argv)
 	if (argc >= 2 && strcmp(argv[1], "cycle") == 0) {
 		return cycle(argc >= 3 ? atoi(argv[2]) : 30);
 	}
-	fprintf(stderr, "usage: camera_test raw [FRAMES] [noae] [noawb] [keepraw|full] [ccm M] [sensor N]\n       camera_test cycle [FRAMES]\n       camera_test noise [SENSOR|all]\n");
+	fprintf(stderr, "usage: camera_test raw [FRAMES] [noae] [noawb] [noisp] [keepraw|full] [ccm M] [sensor N] [focus DAC]\n       camera_test cycle [FRAMES]\n       camera_test noise [SENSOR|all]\n");
 	return 2;
 }

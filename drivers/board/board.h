@@ -84,6 +84,22 @@ enum {
 	HAKIOS_BACKLIGHT_SOFT = 2,              /* the display driver darkens the picture */
 };
 
+/* how a camera sensor's lens motor and optical stabiliser are driven (board: sensor@N { }) */
+enum {
+	HAKIOS_AF_NONE        = 0,
+	HAKIOS_AF_DW9800      = 1,
+	HAKIOS_AF_AK7377      = 2,
+	HAKIOS_AF_LC898229    = 3,
+	HAKIOS_AF_AK7375C     = 4,
+	HAKIOS_AF_IMX766_AUTO = 5,
+};
+
+enum {
+	HAKIOS_OIS_NONE     = 0,
+	HAKIOS_OIS_LC898128 = 1,
+	HAKIOS_OIS_LC898124 = 2,
+};
+
 /* how a camera sensor's supply is switched (board: sensor@N { } vana, vdig, vio) */
 enum {
 	HAKIOS_SUPPLY_NONE = 0,                 /* not switched: always on, or not there */
@@ -398,6 +414,7 @@ struct hakios_board {
 		uint8_t sensor_count;           /* 0: the board says nothing of its cameras */
 		uint8_t test_sensor;            /* which the driver works on by itself (cam=1..4) */
 		uint8_t darwin_sensor, darwin_front;  /* Darwin's back camera (cam=5) and its front one (0xff: none) */
+		uint8_t darwin_ultrawide, darwin_tele; /* Darwin's ultra-wide and telephoto back cameras (0xff: none) */
 		struct hakios_camera_sensor {
 			const char *name;               /* "macro", "wide", ...: what cam_sensor= picks it by */
 			const char *chip;               /* one of the camera driver's chips */
@@ -406,7 +423,14 @@ struct hakios_board {
 			uint8_t reset;                  /* the sensor's reset pin */
 			uint8_t mclk, mclk_pin;         /* which of camcc's MCLKs it runs on, and that clock's pin */
 			uint8_t csiphy;                 /* the CSI receiver its lanes go to */
-			uint8_t focus_motor;            /* 1: a DW9800 moves its lens */
+			uint8_t focus_motor;            /* HAKIOS_AF_*: voice-coil motor kind (0: none) */
+			uint8_t focus_addr;             /* 7-bit I2C address of focus motor (0: default) */
+			uint8_t eeprom_addr;            /* 7-bit I2C address of read-only EEPROM (0: none) */
+			uint8_t ois_kind;               /* HAKIOS_OIS_*: OIS chip kind (0: none) */
+			uint8_t ois_addr;               /* 7-bit I2C address of OIS chip */
+			uint8_t ois_sda, ois_scl;       /* OIS cross-CCI bus pins */
+			uint8_t ois_ldo;                /* PM8008i LDO number for OIS (0: none) */
+			int16_t ois_gpio;               /* OIS enable TLMM GPIO (-1: none) */
 			uint8_t upside_down;            /* 1: its pictures are turned half round from the way Darwin has that camera's */
 			char focus_supply[8];           /* the motor's supply, by its RPMh name, when it has to be switched on; "": none */
 			uint16_t focus_mv;              /* ... and its voltage */

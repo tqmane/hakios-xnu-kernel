@@ -134,6 +134,13 @@ enum {
 	REGS_SMIA,                      /* SMIA: frame length 0x0340, coarse integration 0x0202, analog gain 0x0204, hold 0x0104 */
 	REGS_OV16,                      /* OmniVision, 16-bit addresses: exposure 0x3500.., gain 0x3508, VTS 0x380e, hold 0x3208 */
 };
+enum {
+	GAIN_LINEAR  = 0,               /* SM7325 legacy: gain register passed straight through */
+	GAIN_SONY14  = 1,               /* IMX789/IMX766: 14-bit inverse AG (0x3f00 max) + Q4.8 DG (0x020e) */
+	GAIN_SONY10  = 2,               /* IMX471: 10-bit inverse AG (0x3c0 max), DG fixed 1.0x (0x0100) */
+	GAIN_OV08A10 = 3,               /* OV08A10: octave-quantized Q8 AG (0x0100..0x0f80), DG fixed 0x0400 */
+};
+
 /* the sensor chips this driver knows (tools/boards.py's CAMERA_CHIPS is this list's names) */
 static bool
 camera_is_sm8350(void)
@@ -153,17 +160,19 @@ static const struct chip {
 	uint8_t         regs;           /* the exposure registers: REGS_OV_PAGED, REGS_SMIA or REGS_OV16 */
 	uint8_t         bayer;          /* the picture's order as it comes here (camraw.py's codes: 1 GRBG, 3 BGGR) */
 	uint8_t         pattern_bayer;  /* ... and its own colour bars' (its module file's "tpgon") */
+	uint8_t         gain_model;     /* GAIN_LINEAR / GAIN_SONY14 / GAIN_SONY10 / GAIN_OV08A10 */
 	bool            exposure;       /* cam_shutter, cam_gain and cam_vblank have been tried on it */
-	uint16_t        gain_unity, gain_max;   /* the analog gain register's 1x, and the most it is given */
+	uint16_t        gain_unity, gain_max;   /* the gain's 1x and max in Darwin/userspace units (Q8 for SM8350) */
+	uint16_t        margin;         /* coarse_integration_time <= frame_length_lines - margin */
 } chips[] = {
-	{ "OV02B10", "camera-ov02b10.tab", REGS_OV_PAGED, 3, 2, true, 16, 0xf8 },
-	{ "S5KHM2SD", "camera-s5khm2sd.tab", REGS_SMIA, 1, 2, true, 32, 0x800 },
-	{ "OV16A1Q", "camera-ov16a1q.tab", REGS_OV16, 3, 0, false, 0x100, 0xf80 },
-	{ "S5K4H7", "camera-s5k4h7.tab", REGS_SMIA, 1, 2, false, 32, 0x200 },
-	{ "IMX789", "camera-imx789.tab", REGS_SMIA, 3, 3, true, 0, 0x3f00 },
-	{ "IMX766", "camera-imx766.tab", REGS_SMIA, 3, 3, true, 0, 0x3f00 },
-	{ "OV08A10", "camera-ov08a10.tab", REGS_OV16, 3, 0, true, 0x100, 0x0f80 },
-	{ "IMX471", "camera-imx471.tab", REGS_SMIA, 3, 2, true, 0, 0x3c0 },
+	{ "OV02B10", "camera-ov02b10.tab", REGS_OV_PAGED, 3, 2, GAIN_LINEAR, true, 16, 0xf8, 40 },
+	{ "S5KHM2SD", "camera-s5khm2sd.tab", REGS_SMIA, 1, 2, GAIN_LINEAR, true, 32, 0x800, 40 },
+	{ "OV16A1Q", "camera-ov16a1q.tab", REGS_OV16, 3, 0, GAIN_LINEAR, false, 0x100, 0xf80, 40 },
+	{ "S5K4H7", "camera-s5k4h7.tab", REGS_SMIA, 1, 2, GAIN_LINEAR, false, 32, 0x200, 40 },
+	{ "IMX789", "camera-imx789.tab", REGS_SMIA, 3, 3, GAIN_SONY14, true, 256, 16384, 48 },
+	{ "IMX766", "camera-imx766.tab", REGS_SMIA, 3, 3, GAIN_SONY14, true, 256, 16384, 48 },
+	{ "OV08A10", "camera-ov08a10.tab", REGS_OV16, 3, 0, GAIN_OV08A10, true, 256, 3968, 28 },
+	{ "IMX471", "camera-imx471.tab", REGS_SMIA, 3, 2, GAIN_SONY10, true, 256, 4096, 18 },
 };
 /* a sensor as the rest of this file works on it: the board's wiring, its chip's ways, its clocks' registers */
 struct sensor_hw {
@@ -176,10 +185,13 @@ struct sensor_hw {
 	struct hakios_camera_supply vana, vdig, vio, vaf, vcust1;
 	unsigned        csiphy;
 	uint32_t        phy_cbcr, timer_cmd, timer_cbcr;
-	uint8_t         regs, bayer, pattern_bayer;
-	bool            exposure, focus_motor;
+	uint8_t         regs, bayer, pattern_bayer, gain_model;
+	uint8_t         focus_motor, focus_addr, eeprom_addr;
+	uint8_t         ois_kind, ois_addr, ois_sda, ois_scl, ois_ldo;
+	int16_t         ois_gpio;
+	bool            exposure;
 	const char *    chip;           /* for the frames' header */
-	uint16_t        gain_unity, gain_max;
+	uint16_t        gain_unity, gain_max, margin;
 };
 static struct sensor_hw sensors[4];
 static unsigned sensor_count;
@@ -211,9 +223,11 @@ sensors_from_board(void)
 		to->regs = chip->regs;
 		to->bayer = chip->bayer;
 		to->pattern_bayer = chip->pattern_bayer;
+		to->gain_model = chip->gain_model;
 		to->exposure = chip->exposure;
 		to->gain_unity = chip->gain_unity;
 		to->gain_max = chip->gain_max;
+		to->margin = chip->margin;
 		to->sda = wired->sda;
 		to->scl = wired->scl;
 		to->reset = wired->reset;
@@ -229,7 +243,15 @@ sensors_from_board(void)
 		to->vio = wired->vio;
 		to->vaf = wired->vaf;
 		to->vcust1 = wired->vcust1;
-		to->focus_motor = wired->focus_motor != 0;
+		to->focus_motor = wired->focus_motor;
+		to->focus_addr = wired->focus_addr;
+		to->eeprom_addr = wired->eeprom_addr;
+		to->ois_kind = wired->ois_kind;
+		to->ois_addr = wired->ois_addr;
+		to->ois_sda = wired->ois_sda;
+		to->ois_scl = wired->ois_scl;
+		to->ois_ldo = wired->ois_ldo;
+		to->ois_gpio = wired->ois_gpio;
 		sensor_count = i + 1;
 	}
 	if (sensor_count == 0) {
@@ -531,7 +553,7 @@ supply_slots(const struct hakios_camera_supply *all[5])
 	all[4] = &hw->vcust1;
 }
 
-/* LDO n is one of the sensor's supplies, at that set point. */
+/* LDO n is one of the sensor's supplies (or its OIS supply at 2800 mV), at that set point. */
 static bool
 sensor_ldo(unsigned n, unsigned mv)
 {
@@ -542,6 +564,9 @@ sensor_ldo(unsigned n, unsigned mv)
 		if (all[i]->kind == HAKIOS_SUPPLY_LDO && all[i]->ldo == n && (mv == 0 || all[i]->mv == mv)) {
 			return true;
 		}
+	}
+	if (hw->ois_kind != HAKIOS_OIS_NONE && hw->ois_ldo == n && (mv == 0 || mv == 2800)) {
+		return true;
 	}
 	return false;
 }
@@ -3570,17 +3595,323 @@ sensor_write(uint16_t address, uint16_t value, bool sixteen)
 	       i2c_transfer(&cci_bus, sensor_address(), (uint8_t[]){ out[0], out[1], out[3] }, 3, NULL, 0);
 }
 
+/* ---- RealToRegisterGain (integer-only, matching camera.qcom .so formulas) ----------------------------- */
+
+static void
+gain_to_regs(uint32_t target, uint16_t *ag_reg, uint16_t *dg_reg, uint32_t *applied)
+{
+	switch (hw->gain_model) {
+	case GAIN_SONY14: {
+		/* IMX789 / IMX766: target is Q8 (256 = 1.0x .. 16384 = 64.0x) */
+		uint32_t ag_q8 = target < 256u ? 256u : target > 16384u ? 16384u : target;
+		uint32_t denom = (16384u * 256u + ag_q8 / 2u) / ag_q8;
+		uint32_t reg = denom >= 16384u ? 0u : 16384u - denom;
+
+		if (reg > 0x3f00u) {
+			reg = 0x3f00u;
+		}
+		uint32_t real_ag_q8 = (16384u * 256u) / (16384u - reg);
+		uint32_t dg = target > real_ag_q8 ? (target * 256u + real_ag_q8 / 2u) / real_ag_q8 : 256u;
+
+		if (dg < 0x0100u) {
+			dg = 0x0100u;
+		} else if (dg > 0x0ff0u) {
+			dg = 0x0ff0u;
+		}
+		*ag_reg = (uint16_t)reg;
+		*dg_reg = (uint16_t)dg;
+		*applied = (real_ag_q8 * dg + 128u) / 256u;
+		return;
+	}
+	case GAIN_SONY10: {
+		/* IMX471: target is Q8 (256 = 1.0x .. 4096 = 16.0x); DG fixed at 1.0x (0x0100) */
+		uint32_t ag_q8 = target < 256u ? 256u : target > 4096u ? 4096u : target;
+		uint32_t denom = (1024u * 256u + ag_q8 / 2u) / ag_q8;
+		uint32_t reg = denom >= 1024u ? 0u : 1024u - denom;
+
+		if (reg > 0x3c0u) {
+			reg = 0x3c0u;
+		}
+		*ag_reg = (uint16_t)reg;
+		*dg_reg = 0x0100u;
+		*applied = (1024u * 256u) / (1024u - reg);
+		return;
+	}
+	case GAIN_OV08A10: {
+		/* OV08A10: octave-quantized Q8 (256 = 1.0x .. 3968 = 15.5x); DG fixed at 0x0400 */
+		uint32_t q8 = target < 256u ? 256u : target > 3968u ? 3968u : target;
+
+		if (q8 <= 512u) {
+			q8 &= ~15u;             /* 1/16 steps */
+		} else if (q8 <= 1024u) {
+			q8 &= ~31u;             /* 1/8 steps */
+		} else if (q8 <= 2048u) {
+			q8 &= ~63u;             /* 1/4 steps */
+		} else {
+			q8 &= ~127u;            /* 1/2 steps */
+		}
+		if (q8 < 256u) {
+			q8 = 256u;
+		} else if (q8 > 0x0f80u) {
+			q8 = 0x0f80u;
+		}
+		*ag_reg = (uint16_t)q8;
+		*dg_reg = 0x0400u;
+		*applied = q8;
+		return;
+	}
+	default:
+		*ag_reg = (uint16_t)target;
+		*dg_reg = 0;
+		*applied = target;
+		return;
+	}
+}
+
+/* ---- EEPROM read-only cache (zero write paths by design) ------------------------------------------- */
+
+struct eeprom_cache {
+	bool            probed, valid;
+	uint8_t         head[16];
+	uint16_t        af_inf, af_mac;
+	uint16_t        awb_rg, awb_bg, awb_grgb;
+	uint16_t        lsc_tl, lsc_center, lsc_br;
+};
+static struct eeprom_cache eeprom_caches[4];
+
+static bool
+eeprom_read(uint8_t addr, uint16_t offset, uint8_t *buf, uint32_t len)
+{
+	while (len > 0) {
+		uint32_t chunk = len > 32 ? 32 : len;
+		uint8_t where[2] = { (uint8_t)(offset >> 8), (uint8_t)offset };
+
+		if (!i2c_transfer(&cci_bus, addr, where, 2, buf, chunk)) {
+			return false;
+		}
+		offset = (uint16_t)(offset + chunk);
+		buf += chunk;
+		len -= chunk;
+	}
+	return true;
+}
+
+static bool ois_ldo_switched;
+static bool ois_gpio_switched;
+static uint32_t ois_gpio_found_cfg, ois_gpio_found_io;
+static bool ois_active;
+static struct bus ois_bus;
+
+static void
+eeprom_probe_and_cache(void)
+{
+	struct eeprom_cache *ec;
+	uint8_t addr = hw->eeprom_addr;
+	uint8_t af_buf[12] = { 0 };
+	uint16_t lsc_off = 0;
+	uint8_t lsc_pt[2] = { 0 };
+
+	if (addr == 0 || hw_index >= 4) {
+		return;
+	}
+	ec = &eeprom_caches[hw_index];
+	if (ec->probed) {
+		return;
+	}
+	ec->probed = true;
+	if (!eeprom_read(addr, 0x0000, ec->head, sizeof(ec->head))) {
+		/* wide EEPROM may need PM8008i LDO6 (2.8 V) on some modules */
+		if (hw->ois_ldo != 0 && !ldo_switched[hw->ois_ldo] && !ldo_was_on[hw->ois_ldo]) {
+			if (ldo_on(hw->ois_ldo, 2800)) {
+				ois_ldo_switched = true;
+				wait_ms(2);
+			}
+		}
+		if (!eeprom_read(addr, 0x0000, ec->head, sizeof(ec->head))) {
+			say("camera: EEPROM at 0x%02x (%s) did not answer (read-only probe skipped)\n", addr, hw->name);
+			return;
+		}
+	}
+	ec->valid = true;
+	if (eeprom_read(addr, 0x0090, af_buf, sizeof(af_buf))) {
+		ec->af_inf = (uint16_t)(af_buf[2] | (af_buf[3] << 8));
+		ec->af_mac = (uint16_t)(af_buf[4] | (af_buf[5] << 8));
+		ec->awb_rg = (uint16_t)(af_buf[6] | (af_buf[7] << 8));
+		ec->awb_bg = (uint16_t)(af_buf[8] | (af_buf[9] << 8));
+		ec->awb_grgb = (uint16_t)(af_buf[10] | (af_buf[11] << 8));
+	}
+	if (strcmp(hw->chip, "IMX789") == 0) {
+		lsc_off = 0x2f20;
+	} else if (strcmp(hw->chip, "IMX766") == 0) {
+		lsc_off = 0x0620;
+	} else {
+		lsc_off = 0x05b0;
+	}
+	if (eeprom_read(addr, lsc_off, lsc_pt, 2)) {
+		ec->lsc_tl = (uint16_t)(lsc_pt[0] | (lsc_pt[1] << 8));
+	}
+	if (eeprom_read(addr, (uint16_t)(lsc_off + (6 * 17 + 8) * 2), lsc_pt, 2)) {
+		ec->lsc_center = (uint16_t)(lsc_pt[0] | (lsc_pt[1] << 8));
+	}
+	if (eeprom_read(addr, (uint16_t)(lsc_off + (12 * 17 + 16) * 2), lsc_pt, 2)) {
+		ec->lsc_br = (uint16_t)(lsc_pt[0] | (lsc_pt[1] << 8));
+	}
+	say("camera: EEPROM 0x%02x (%s, read-only): head %02x %02x %02x %02x %02x %02x %02x %02x [0x0a]=%02x; "
+	    "af92=%u/%u awb96=%u/%u/%u; lsc@%#x tl=%u ctr=%u br=%u\n",
+	    addr, hw->name, ec->head[0], ec->head[1], ec->head[2], ec->head[3],
+	    ec->head[4], ec->head[5], ec->head[6], ec->head[7], ec->head[0x0a],
+	    ec->af_inf, ec->af_mac, ec->awb_rg, ec->awb_bg, ec->awb_grgb,
+	    lsc_off, ec->lsc_tl, ec->lsc_center, ec->lsc_br);
+}
+
+/* ---- OIS volatile control ONLY (strict 5-register whitelist; zero NVM/FW/cal writes) --------------- */
+
+static bool
+ois_write32(uint16_t reg, uint32_t val)
+{
+	uint8_t out[6];
+
+	/* Strictly whitelist volatile control registers only. Never permit download/time/cal/NVM writes. */
+	if (reg != 0xf000 && reg != 0xf010 && reg != 0xf012 && reg != 0xf013 && reg != 0x8364) {
+		return false;
+	}
+	out[0] = (uint8_t)(reg >> 8);
+	out[1] = (uint8_t)(reg & 0xff);
+	out[2] = (uint8_t)(val >> 24);
+	out[3] = (uint8_t)(val >> 16);
+	out[4] = (uint8_t)(val >> 8);
+	out[5] = (uint8_t)(val & 0xff);
+	return i2c_transfer(&ois_bus, hw->ois_addr, out, 6, NULL, 0);
+}
+
+static bool
+ois_read32(uint16_t reg, uint32_t *val)
+{
+	uint8_t where[2] = { (uint8_t)(reg >> 8), (uint8_t)(reg & 0xff) }, in[4] = { 0 };
+
+	if (!i2c_transfer(&ois_bus, hw->ois_addr, where, 2, in, 4)) {
+		return false;
+	}
+	*val = ((uint32_t)in[0] << 24) | ((uint32_t)in[1] << 16) | ((uint32_t)in[2] << 8) | in[3];
+	return true;
+}
+
+static bool
+ois_poll_ready(void)
+{
+	uint32_t st = ~0u;
+
+	for (int i = 0; i < 100; i++) {
+		if (!ois_read32(0xf100, &st)) {
+			return false;
+		}
+		if (st == 0) {
+			return true;
+		}
+		wait_ms(1);
+	}
+	say("camera: OIS 0xf100 poll timeout (last=%#x)\n", st);
+	return false;
+}
+
+static void
+ois_down(void)
+{
+	if (ois_active) {
+		(void)ois_write32(0xf010, 0x00000003u);
+		wait_ms(5);
+		(void)ois_poll_ready();
+		(void)ois_write32(0xf012, 0x00000000u);
+		(void)ois_poll_ready();
+		ois_active = false;
+		say("camera: OIS centered and servo off (%s)\n", hw->name);
+	}
+	if (ois_gpio_switched && hw->ois_gpio >= 0) {
+		unsigned pin = (unsigned)hw->ois_gpio;
+
+		wr(GPIO_IO(pin), 0);
+		spin_us(10);
+		wr(GPIO_IO(pin), ois_gpio_found_io & 2);
+		wr(GPIO_CFG(pin), ois_gpio_found_cfg);
+		ois_gpio_switched = false;
+		say("camera: OIS gpio%u restored\n", pin);
+	}
+	if (ois_ldo_switched && hw->ois_ldo != 0) {
+		ldo_off(hw->ois_ldo);
+		ois_ldo_switched = false;
+	}
+}
+
+static void
+ois_up(void)
+{
+	uint32_t no_ois = 0;
+
+	if (hw->ois_kind == HAKIOS_OIS_NONE || hw->ois_addr == 0) {
+		return;
+	}
+	if (PE_parse_boot_argn("cam_ois", &no_ois, sizeof(no_ois)) && no_ois == 0) {
+		say("camera: OIS disabled by cam_ois=0\n");
+		return;
+	}
+	ois_bus.name = "the OIS cross-CCI";
+	ois_bus.pins.sda = hw->ois_sda;
+	ois_bus.pins.scl = hw->ois_scl;
+	if (hw->ois_ldo != 0 && !ldo_switched[hw->ois_ldo] && !ldo_was_on[hw->ois_ldo]) {
+		if (!ldo_on(hw->ois_ldo, 2800)) {
+			say("camera: OIS LDO%u failed to turn on: skipping OIS\n", hw->ois_ldo);
+			return;
+		}
+		ois_ldo_switched = true;
+	}
+	if (hw->ois_gpio >= 0) {
+		unsigned pin = (unsigned)hw->ois_gpio;
+
+		ois_gpio_found_cfg = rd(GPIO_CFG(pin));
+		ois_gpio_found_io = rd(GPIO_IO(pin));
+		ois_gpio_switched = true;
+		wr(GPIO_IO(pin), 2);
+		(void)tlmm_cfg_write(pin, CFG_OUTPUT | CFG_DRIVE_MA(2));
+		wait_ms(5);
+	}
+	if (hw->ois_kind == HAKIOS_OIS_LC898124) {
+		if (!ois_write32(0xf000, 0x00000000u) || !ois_poll_ready()) {
+			say("camera: OIS LC898124 (0x%02x) did not answer on gpio%u/%u\n", hw->ois_addr, hw->ois_sda, hw->ois_scl);
+			ois_down();
+			return;
+		}
+	} else {
+		if (!ois_poll_ready()) {
+			say("camera: OIS LC898128 (0x%02x) did not answer on gpio%u/%u\n", hw->ois_addr, hw->ois_sda, hw->ois_scl);
+			ois_down();
+			return;
+		}
+	}
+	ois_active = true;
+	if (!ois_write32(0xf010, 0x00000003u)) {
+		goto fail;
+	}
+	wait_ms(5);
+	if (!ois_poll_ready() || !ois_write32(0xf012, 0x00000001u) || !ois_poll_ready() ||
+	    !ois_write32(0xf013, 0x00000000u) ||
+	    (hw->ois_kind == HAKIOS_OIS_LC898128 && !ois_write32(0x8364, 0x2a000000u)) ||
+	    !ois_poll_ready()) {
+		goto fail;
+	}
+	say("camera: OIS %s (0x%02x on gpio%u/%u) centered, servo on, movie mode (volatile only)\n",
+	    hw->ois_kind == HAKIOS_OIS_LC898128 ? "LC898128" : "LC898124",
+	    hw->ois_addr, hw->ois_sda, hw->ois_scl);
+	return;
+fail:
+	say("camera: OIS %s init failed: putting back safely\n", hw->name);
+	ois_down();
+}
+
+/* ---- voice-coil focus motors (DW9800, AK7377, LC898229, AK7375C) ------------------------------------ */
+
 /*
  * The wide camera's lens: a voice-coil motor driven by a Dongwoon DW9800 on the sensor's own I2C at
- * 0x0c (the module file's actuatorDriver, "<phone>_sunny_s5khm2sd_dw9800_wide"), powered by the
- * PM8350C's L9 (the device tree's actuator0: cam_vaf at 2.8 V, a regulator the SD card's slot has as
- * its vdd too; RPMh's "ldoc9"). The module file's initialisation, as it is: 0x02 = 0x01 (power down),
- * 0x02 = 0x00 and 1 ms, 0x02 = 0x02 (ring control), 0x06 = 0x40 (SAC3), 0x07 = 0x07 (its timing), the
- * position 0x190 and 20 ms, then 0x12c. The position is ten bits, 0x03 (the high two) and 0x04 written
- * together (its registerParam). Those registers only are written. A sensor without focus-motor has a
- * fixed lens. When the motor does not answer, its supply (the sensor node's focus-supply) is switched
- * on (and back off at the end) and it is asked again; at the end the lens is let down to 0 and the chip
- * powered down.
+ * 0x0c (SM7325), or AK7377 / LC898229 / AK7375C (SM8350).
  */
 #define AF_ADDRESS              0x0c
 #define AF_CONTROL              0x02            /* [0] power down, [1] ring control */
@@ -3593,6 +3924,7 @@ static bool vaf_voted;                  /* a vote of ours on the lens motor's su
 static uint32_t vaf_at;                 /* ... to that resource (the sensor's then: another may be chosen before it is given back) */
 static const char *vaf_name;
 static uint32_t af_position = HAKIOS_CAMERA_NO_FOCUS;
+static uint8_t af_active_kind, af_active_addr;
 
 /* (a look, for now: what the LDOs say after the motor does something; said only when not all is well) */
 static void
@@ -3681,17 +4013,165 @@ vaf(bool on)
 	return sent == RPMH_DONE;
 }
 
+static bool
+af_i2c_write(uint8_t addr, uint8_t reg, uint8_t v0, uint8_t v1, bool two_bytes)
+{
+	uint8_t out[3] = { reg, v0, v1 };
+
+	return i2c_transfer(&cci_bus, addr, out, two_bytes ? 3 : 2, NULL, 0);
+}
+
+static bool
+af_i2c_read1(uint8_t addr, uint8_t reg, uint8_t *val)
+{
+	return i2c_transfer(&cci_bus, addr, &reg, 1, val, 1);
+}
+
+static bool
+af_write_pos(uint32_t position)
+{
+	uint16_t p = (uint16_t)(position > 1023 ? 1023 : position);
+
+	switch (af_active_kind) {
+	case HAKIOS_AF_DW9800:
+		return af_write(AF_POSITION, p);
+	case HAKIOS_AF_AK7377:
+	case HAKIOS_AF_AK7375C:
+		/* 10-bit code placed in bits [15:6] of 0x00/0x01 */
+		return af_i2c_write(af_active_addr, 0x00, (uint8_t)(p >> 2), (uint8_t)((p & 3) << 6), true);
+	case HAKIOS_AF_LC898229:
+		/* 10-bit code in 0x84/0x85 big-endian */
+		return af_i2c_write(af_active_addr, 0x84, (uint8_t)((p >> 8) & 3), (uint8_t)(p & 0xff), true);
+	default:
+		return false;
+	}
+}
+
+static bool
+ak7377_init(uint8_t addr)
+{
+	if (!af_i2c_write(addr, 0x02, 0x40, 0, false)) {
+		return false;
+	}
+	wait_ms(1);
+	if (!af_i2c_write(addr, 0x02, 0x00, 0, false)) {
+		return false;
+	}
+	wait_ms(1);
+	af_active_kind = HAKIOS_AF_AK7377;
+	af_active_addr = addr;
+	if (!af_write_pos(0x190)) {
+		return false;
+	}
+	af_position = 0x190;
+	say("camera: the lens motor (AK7377 at 0x%02x) is up, the lens at %u\n", addr, af_position);
+	return true;
+}
+
+static bool
+lc898229_init(uint8_t addr)
+{
+	uint8_t busy = 0xff;
+
+	if (!af_i2c_write(addr, 0xe0, 0x01, 0, false)) {
+		return false;
+	}
+	wait_ms(1);
+	for (int i = 0; i < 50; i++) {
+		if (!af_i2c_read1(addr, 0xb3, &busy)) {
+			return false;
+		}
+		if (busy == 0) {
+			break;
+		}
+		wait_ms(1);
+	}
+	af_active_kind = HAKIOS_AF_LC898229;
+	af_active_addr = addr;
+	if (!af_write_pos(0x190)) {
+		return false;
+	}
+	af_position = 0x190;
+	say("camera: the lens motor (LC898229 at 0x%02x, busy=%#x) is up, the lens at %u\n", addr, busy, af_position);
+	return true;
+}
+
+static bool
+ak7375c_init(uint8_t addr)
+{
+	if (!af_i2c_write(addr, 0x00, 0xaa, 0, false)) {
+		return false;
+	}
+	wait_ms(1);
+	if (!af_i2c_write(addr, 0x01, 0xbb, 0, false)) {
+		return false;
+	}
+	wait_ms(1);
+	if (!af_i2c_write(addr, 0x02, 0x00, 0, false)) {
+		return false;
+	}
+	wait_ms(1);
+	af_active_kind = HAKIOS_AF_AK7375C;
+	af_active_addr = addr;
+	if (!af_write_pos(0x190)) {
+		return false;
+	}
+	af_position = 0x190;
+	say("camera: the lens motor (AK7375C at 0x%02x) is up, the lens at %u\n", addr, af_position);
+	return true;
+}
+
 static void
 af_up(bool sensor_frames)
 {
 	af_position = HAKIOS_CAMERA_NO_FOCUS;
-	if (!hw->focus_motor || !sensor_frames) {
+	af_active_kind = HAKIOS_AF_NONE;
+	af_active_addr = 0;
+	if (hw->focus_motor == HAKIOS_AF_NONE || !sensor_frames) {
 		return;
 	}
+	if (hw->focus_motor == HAKIOS_AF_AK7377) {
+		uint8_t addr = hw->focus_addr ? hw->focus_addr : 0x0c;
+
+		if (!ak7377_init(addr)) {
+			af_active_kind = HAKIOS_AF_NONE;
+			say("camera: the lens motor (AK7377 at 0x%02x) did not answer\n", addr);
+		}
+		return;
+	}
+	if (hw->focus_motor == HAKIOS_AF_LC898229) {
+		uint8_t addr = hw->focus_addr ? hw->focus_addr : 0x72;
+
+		if (!lc898229_init(addr)) {
+			af_active_kind = HAKIOS_AF_NONE;
+			say("camera: the lens motor (LC898229 at 0x%02x) did not answer\n", addr);
+		}
+		return;
+	}
+	if (hw->focus_motor == HAKIOS_AF_AK7375C) {
+		uint8_t addr = hw->focus_addr ? hw->focus_addr : 0x74;
+
+		if (!ak7375c_init(addr)) {
+			af_active_kind = HAKIOS_AF_NONE;
+			say("camera: the lens motor (AK7375C at 0x%02x) did not answer\n", addr);
+		}
+		return;
+	}
+	if (hw->focus_motor == HAKIOS_AF_IMX766_AUTO) {
+		if (!lc898229_init(0x72) && !ak7375c_init(0x74)) {
+			af_active_kind = HAKIOS_AF_NONE;
+			say("camera: IMX766 lens motor did not answer at 0x72 (LC898229) or 0x74 (AK7375C)\n");
+		}
+		return;
+	}
+	/* HAKIOS_AF_DW9800 (SM7325) */
+	af_active_kind = HAKIOS_AF_DW9800;
+	af_active_addr = AF_ADDRESS;
 	if (!af_write(AF_CONTROL, 0x01)) {
 		say("camera: the lens motor (DW9800 at 0x0c) does not answer: its supply on\n");
 		if (!vaf(true)) {
 			(void)vaf(false);       /* (sent but not answered, it may be in force: given back; nothing when it was not sent) */
+			af_active_kind = HAKIOS_AF_NONE;
 			return;
 		}
 		wait_ms(2);
@@ -3699,6 +4179,7 @@ af_up(bool sensor_frames)
 		if (!af_write(AF_CONTROL, 0x01)) {
 			say("camera: the lens motor does not answer with its supply on either: no focus in this session\n");
 			(void)vaf(false);
+			af_active_kind = HAKIOS_AF_NONE;
 			return;
 		}
 	}
@@ -3718,17 +4199,18 @@ af_up(bool sensor_frames)
 	say("camera: the lens motor (DW9800) is up, the lens at %u\n", af_position);
 	return;
 failed:
+	af_active_kind = HAKIOS_AF_NONE;
 	say("camera: the lens motor stopped answering during its initialisation: no focus in this session\n");
 }
 
 static void
 af_move(uint32_t position)
 {
-	if (af_position == HAKIOS_CAMERA_NO_FOCUS) {
+	if (af_position == HAKIOS_CAMERA_NO_FOCUS || af_active_kind == HAKIOS_AF_NONE) {
 		return;
 	}
 	position = position > 1023 ? 1023 : position;
-	if (position != af_position && af_write(AF_POSITION, (uint16_t)position)) {
+	if (position != af_position && af_write_pos(position)) {
 		char when[48];
 
 		snprintf(when, sizeof(when), "the lens from %u to %u", af_position, position);
@@ -3740,7 +4222,7 @@ af_move(uint32_t position)
 static void
 af_down(void)
 {
-	if (af_position != HAKIOS_CAMERA_NO_FOCUS) {
+	if (af_position != HAKIOS_CAMERA_NO_FOCUS && af_active_kind != HAKIOS_AF_NONE) {
 		/* down in steps, not to knock the lens against its stop */
 		while (af_position > 0) {
 			uint32_t was = af_position;
@@ -3751,8 +4233,14 @@ af_down(void)
 			}
 			wait_ms(10);
 		}
-		(void)af_write(AF_CONTROL, 0x01);
+		if (af_active_kind == HAKIOS_AF_DW9800) {
+			(void)af_write(AF_CONTROL, 0x01);
+		} else if (af_active_kind == HAKIOS_AF_AK7377 || af_active_kind == HAKIOS_AF_AK7375C) {
+			(void)af_i2c_write(af_active_addr, 0x02, 0x40, 0, false);
+		}
 		af_position = HAKIOS_CAMERA_NO_FOCUS;
+		af_active_kind = HAKIOS_AF_NONE;
+		af_active_addr = 0;
 	}
 	if (vaf_voted) {
 		(void)vaf(false);
@@ -3935,6 +4423,17 @@ capture_sensor(void)
 		say("camera: sensor test pattern 0x0600 <- %#x\n", pattern);
 	}
 	if (pat_ok && sensor_table("on") && exposure(mode)) {
+		uint32_t cam_focus = 0;
+
+		eeprom_probe_and_cache();
+		if (pattern == 0) {
+			af_up(true);
+			if (PE_parse_boot_argn("cam_focus", &cam_focus, sizeof(cam_focus)) && af_position != HAKIOS_CAMERA_NO_FOCUS) {
+				af_move(cam_focus);
+				wait_ms(20);
+			}
+			ois_up();
+		}
 		sensor_diag_read("before");
 		/* frames one after the other into the two places, the last of `wanted' kept (the first ones come before the exposure) */
 		for (unsigned ms = 0, done = 0; ms < 5000 && done < wanted; ms += 2) {
@@ -3960,6 +4459,8 @@ capture_sensor(void)
 		show_paths("after the frames");
 		show_csiphy("after the frames");
 		sensor_diag_read("after");
+		ois_down();
+		af_down();
 		(void)sensor_table("off");
 	}
 	smmu_faults();
@@ -3999,7 +4500,7 @@ capture_sensor(void)
 #define PLACE_SPARE             (256u << 10)    /* room after each frame: some come longer than the mode's lines */
 #define IDLE_MS                 1000
 #define FRAME_TIMEOUT_MS        1500
-#define EXPOSURE_MARGIN         40
+#define EXPOSURE_MARGIN         (hw->margin ? hw->margin : 40u)
 #define GAIN_UNITY              (hw->gain_unity)
 #define GAIN_MAX                (hw->gain_max)
 #define FRAME_LINES_MAX         0xfff0
@@ -4116,24 +4617,36 @@ smia_look(void)
 }
 
 static bool
-exposure_write(uint32_t lines, uint32_t gain, uint32_t frame_lines)
+exposure_write(uint32_t lines, uint32_t gain, uint32_t frame_lines, uint32_t *applied_gain_out)
 {
+	uint16_t ag_reg = 0, dg_reg = 0;
+	uint32_t applied = gain;
 	bool ok;
 
+	gain_to_regs(gain, &ag_reg, &dg_reg, &applied);
+	if (applied_gain_out != NULL) {
+		*applied_gain_out = applied;
+	}
 	switch (hw->regs) {
 	case REGS_SMIA:
-		ok = sensor_table("holdon") && sensor_write(0x0340, (uint16_t)frame_lines, true) && sensor_write(0x0202, (uint16_t)lines, true) &&
-		    sensor_write(0x0204, (uint16_t)gain, true) && sensor_table("holdoff");
+		ok = sensor_table("holdon") && sensor_write(0x0340, (uint16_t)frame_lines, true) &&
+		    sensor_write(0x0202, (uint16_t)lines, true) &&
+		    sensor_write(0x0204, ag_reg, true) &&
+		    (dg_reg == 0 || sensor_write(0x020e, dg_reg, true)) &&
+		    sensor_table("holdoff");
 		break;
 	case REGS_OV16: {
 		bool ov08a10 = strcmp(hw->chip, "OV08A10") == 0;
 
-		ok = sensor_table("holdon") && sensor_write(0x380e, (uint16_t)(frame_lines >> 8), false) &&
+		ok = (ov08a10 || sensor_table("holdon")) &&
+		    sensor_write(0x380e, (uint16_t)(frame_lines >> 8), false) &&
 		    sensor_write(0x380f, (uint16_t)(frame_lines & 0xff), false) &&
 		    (ov08a10 || sensor_write(0x3500, (uint16_t)(lines >> 16 & 0xf), false)) &&
-		    sensor_write(0x3501, (uint16_t)(lines >> 8 & 0xff), false) && sensor_write(0x3502, (uint16_t)(lines & 0xff), false) &&
-		    sensor_write(0x3508, (uint16_t)(gain >> 8 & 0x1f), false) && sensor_write(0x3509, (uint16_t)(gain & 0xff), false) &&
-		    sensor_table("holdoff");
+		    sensor_write(0x3501, (uint16_t)(lines >> 8 & 0xff), false) &&
+		    sensor_write(0x3502, (uint16_t)(lines & 0xff), false) &&
+		    sensor_write(0x3508, (uint16_t)(ag_reg >> 8 & 0x1f), false) &&
+		    sensor_write(0x3509, (uint16_t)(ag_reg & 0xff), false) &&
+		    (ov08a10 || sensor_table("holdoff"));
 		break;
 	}
 	default: {
@@ -4141,7 +4654,7 @@ exposure_write(uint32_t lines, uint32_t gain, uint32_t frame_lines)
 
 		ok = sensor_write(0xfd, 0x01, false) && sensor_write(0x14, (uint16_t)(extra >> 8), false) &&
 		    sensor_write(0x15, (uint16_t)(extra & 0xff), false) && sensor_write(0x0e, (uint16_t)(lines >> 8), false) &&
-		    sensor_write(0x0f, (uint16_t)(lines & 0xff), false) && sensor_write(0x22, (uint16_t)gain, false) &&
+		    sensor_write(0x0f, (uint16_t)(lines & 0xff), false) && sensor_write(0x22, ag_reg, false) &&
 		    sensor_write(0xfe, 0x02, false) && sensor_write(0xfd, 0x00, false);
 		break;
 	}
@@ -4209,6 +4722,7 @@ darwin_stop(const char *why)
 		(void)sensor_table("off");
 	}
 	darwin_sensor_on = false;
+	ois_down();
 	af_down();
 	/* (only when the paths were set up: a start that failed before them -- a PMIC that did not answer -- has no CSID mapped) */
 	if (csid_running || ife_running) {
@@ -4328,16 +4842,23 @@ darwin_start(void)
 	lck_mtx_unlock(&darwin_lock);
 	exposure_limits(&lines, &gain, &frame_lines);
 	darwin_sensor_on = true;
-	if (!sensor_table("on") || !exposure_write(lines, gain, frame_lines)) {
+	uint32_t applied_gain = gain;
+
+	if (!sensor_table("on") || !exposure_write(lines, gain, frame_lines, &applied_gain)) {
 		return false;
 	}
+	eeprom_probe_and_cache();
 	af_up(darwin_source == SOURCE_SENSOR);
+	if (darwin_source == SOURCE_SENSOR) {
+		ois_up();
+	}
 	darwin_now.lines = darwin_next.lines = lines;
-	darwin_now.gain = darwin_next.gain = gain;
+	darwin_now.gain = darwin_next.gain = applied_gain;
 	darwin_now.frame_lines = darwin_next.frame_lines = frame_lines;
 	darwin_next.from = 0;
-	say("camera: the frames for Darwin: mode %u, %ux%u, %u lines of %u ns a frame at the shortest; exposure %u lines, gain %#x, "
-	    "frame %u lines\n", darwin_mode_n, darwin_mode->width, darwin_mode->height, darwin_mode->frame_length, darwin_line_ns, lines, gain, frame_lines);
+	say("camera: the frames for Darwin: mode %u, %ux%u, %u lines of %u ns a frame at the shortest; exposure %u lines, gain %u (req %u, 1x=%u), "
+	    "frame %u lines\n", darwin_mode_n, darwin_mode->width, darwin_mode->height, darwin_mode->frame_length, darwin_line_ns,
+	    lines, applied_gain, gain, GAIN_UNITY, frame_lines);
 	return true;
 }
 
@@ -4458,11 +4979,13 @@ darwin_session(void)
 		if (ask && darwin_source != SOURCE_CSID_TPG) {
 			exposure_limits(&lines, &gain, &frame_lines);
 			if (lines != darwin_now.lines || gain != darwin_now.gain || frame_lines != darwin_now.frame_lines) {
-				if (!exposure_write(lines, gain, frame_lines)) {
+				uint32_t applied_gain = gain;
+
+				if (!exposure_write(lines, gain, frame_lines, &applied_gain)) {
 					break;
 				}
 				darwin_next.lines = lines;
-				darwin_next.gain = gain;
+				darwin_next.gain = applied_gain;
 				darwin_next.frame_lines = frame_lines;
 				darwin_next.from = darwin_frames_done + 2;
 				darwin_longest_lines = MAX(darwin_longest_lines, frame_lines);
@@ -4745,6 +5268,8 @@ camdev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	f.upside_down = hakios_board()->cameras.sensors[hw_index].upside_down;
 	f.darwin_back = hakios_board()->cameras.darwin_sensor;
 	f.darwin_front = hakios_board()->cameras.darwin_front;
+	f.darwin_ultrawide = hakios_board()->cameras.darwin_ultrawide;
+	f.darwin_tele = hakios_board()->cameras.darwin_tele;
 	lck_mtx_unlock(&darwin_lock);
 
 	error = uiomove((caddr_t)&f, (int)MIN(sizeof(f), (size_t)uio_resid(uio)), uio);
@@ -4890,7 +5415,7 @@ camdev_make(void)
  * take hundreds of megabytes of the phone's memory.
  */
 #define DARWIN_MOST_PIXELS      13000000ull
-#define DARWIN_MOST_FPS_MILLI   31000u
+#define DARWIN_MOST_FPS_MILLI   121000u
 
 static bool
 darwin_mode_fits(const struct ctab_mode *o)
@@ -4900,9 +5425,8 @@ darwin_mode_fits(const struct ctab_mode *o)
 
 /*
  * The sensor (and its mode) the sessions take: its tables, the mode asked for or else the one with
- * the most pixels of those at 4:3 that darwin_mode_fits() (the wide one's 4000x3000, the front one's
- * 2304x1728, the ultra-wide's 3264x2448, the macro's 1600x1200), the colour bars' source (cam_pattern),
- * the first exposure. False if the sensor cannot be used, or the mode asked for is past those limits.
+ * the most pixels of those at ~4:3 and <= 31 fps that darwin_mode_fits() (IMX789 4000x3008@30,
+ * IMX766 4096x3072@30, OV08A10 3264x2448@30, IMX471 2328x1748@30).
  */
 static bool
 darwin_select(unsigned index, uint32_t mode_n)
@@ -4921,10 +5445,23 @@ darwin_select(unsigned index, uint32_t mode_n)
 		for (uint32_t m = 0; m < ctab->modes; m++) {
 			const struct ctab_mode *o = &ctab_modes[m];
 			uint64_t pixels = (uint64_t)o->width * o->height;
+			int64_t diff = (int64_t)o->width * 3 - (int64_t)o->height * 4;
+			bool is43 = diff >= -(int64_t)o->width / 16 && diff <= (int64_t)o->width / 16;
 
-			if (o->width * 3 == o->height * 4 && darwin_mode_fits(o) && pixels > best) {
+			if (is43 && o->fps_milli <= 31000u && darwin_mode_fits(o) && pixels > best) {
 				best = pixels;
 				mode_n = m;
+			}
+		}
+		if (best == 0) {
+			for (uint32_t m = 0; m < ctab->modes; m++) {
+				const struct ctab_mode *o = &ctab_modes[m];
+				uint64_t pixels = (uint64_t)o->width * o->height;
+
+				if (darwin_mode_fits(o) && pixels > best) {
+					best = pixels;
+					mode_n = m;
+				}
 			}
 		}
 	}
@@ -5142,10 +5679,7 @@ camera_thread(__unused void *parameter, __unused wait_result_t result)
 	find_pins();
 	look();
 	look_around();
-	if (camera_is_sm8350() && level >= 5) {
-		say("camera: SM8350 Titan 580 cam=%u is not enabled yet (Phase 5 pending)\n", level);
-		power_down();
-	} else if (level == 3) {
+	if (level == 3) {
 		capture_tpg();
 		power_down();
 	} else if (level == 5) {
@@ -5157,6 +5691,7 @@ camera_thread(__unused void *parameter, __unused wait_result_t result)
 	} else if (level >= 2) {
 		if (ctab_load() && power_up() && healthy()) {
 			(void)read_chip_id();
+			eeprom_probe_and_cache();
 			(void)healthy();
 			show_ldos();
 		}
@@ -5237,6 +5772,7 @@ hakios_camera_quiesce(void)
 	broken = false;                 /* (one last time, whatever went before) */
 	csiphy_down();
 	titan_down();
+	ois_down();
 	af_down();                      /* (the lens motor's supply vote too: it stayed on after the kernel had left) */
 	power_down();
 }
