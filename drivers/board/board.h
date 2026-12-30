@@ -367,6 +367,7 @@ struct hakios_board {
 		uint32_t vdd_mv;                /* voltage in mV (e.g. 3008) */
 		const char *vddio_supply;       /* optional RPMh VRM I/O rail (e.g. "ldoc2") */
 		uint32_t vddio_mv;              /* voltage in mV (e.g. 1800) */
+		uint8_t oplus_sensor_devinfo;   /* publish Oplus SMEM_SENSOR (item 130) before SLPI start */
 	} slpi;
 
 	/* the microphones' codec (board: mic { }) */

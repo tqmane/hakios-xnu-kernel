@@ -166,7 +166,8 @@ BOARD_SCHEMA = {
     'slpi': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True),
              'fastrpc_stream': (int, True), 'fastrpc_iova': (int, True),
              'vdd_supply': (str, False), 'vdd_mv': (int, False),
-             'vddio_supply': (str, False), 'vddio_mv': (int, False)},
+             'vddio_supply': (str, False), 'vddio_mv': (int, False),
+             'oplus_sensor_devinfo': (bool, False)},
     'gpu': {'model': (str, True), 'chip_id': (int, True), 'firmware': (str, True), 'gmem_kb': (int, True),
             'primitive_fifo': (int, True), 'hang_cycles': (int, True), 'uche_cmdq_config': (int, False),
             'speed_fuse': (int, True), 'gaming_fuse': (int, True), 'highest_bank_bit': (int, True),
@@ -1216,7 +1217,8 @@ def table_text(socs, boards):
                        f'.fastrpc_stream = {slpi["fastrpc_stream"]:#x}, '
                        f'.fastrpc_iova = {slpi["fastrpc_iova"]:#010x}, '
                        f'.vdd_supply = {vdd}, .vdd_mv = {slpi.get("vdd_mv", 0)}, '
-                       f'.vddio_supply = {vddio}, .vddio_mv = {slpi.get("vddio_mv", 0)} }},')
+                       f'.vddio_supply = {vddio}, .vddio_mv = {slpi.get("vddio_mv", 0)}, '
+                       f'.oplus_sensor_devinfo = {int(slpi.get("oplus_sensor_devinfo", False))} }},')
         radio = board.get('wifi')
         if radio:
             supplies = ", ".join(c_string(name) for name in radio.get("supplies", ["", "", ""]))

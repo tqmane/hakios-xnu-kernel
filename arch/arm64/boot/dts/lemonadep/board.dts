@@ -108,6 +108,7 @@
 		vdd-mv = <3008>;
 		vddio-supply = "ldoc2";
 		vddio-mv = <1800>;
+		oplus-sensor-devinfo;
 	};
 
 	mic {

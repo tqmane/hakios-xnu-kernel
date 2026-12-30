@@ -1156,11 +1156,11 @@ step_image(void)
 #define LOCK_US                 1u
 
 static bool
-our_item_make(uint32_t partition)
+smem_item_make(uint32_t partition, uint32_t item, uint32_t raw_size)
 {
 	struct smem_partition header;
 	struct smem_entry entry;
-	const uint32_t item_size = (sizeof(struct smp2p) + 7) & ~7u, need_bytes = sizeof(entry) + item_size;
+	const uint32_t item_size = (raw_size + 7u) & ~7u, need_bytes = sizeof(entry) + item_size;
 	uint32_t owner = ~0u, at;
 	bool made = false;
 
@@ -1185,19 +1185,23 @@ our_item_make(uint32_t partition)
 	}
 	for (at = sizeof(header); at < header.free_uncached;) {
 		if (!smem_peek(partition + at, &entry, sizeof(entry)) || entry.canary != SMEM_CANARY ||
-		    entry.item == ITEM_SMP2P_OURS || entry.size > header.size) {
+		    entry.size > header.size) {
 			break;
+		}
+		if (entry.item == item) {
+			made = true;
+			goto out;
 		}
 		at += sizeof(entry) + entry.padding_header + entry.size;
 	}
 	if (at != header.free_uncached || at + need_bytes > header.free_cached) {
 		printf("slpi: %u: cannot append item %u at +%#x (mark %#x, cached %#x)\n",
-		    step, ITEM_SMP2P_OURS, at, header.free_uncached, header.free_cached);
+		    step, item, at, header.free_uncached, header.free_cached);
 		goto out;
 	}
-	smem_poke(partition + at, SMEM_CANARY | ITEM_SMP2P_OURS << 16);
+	smem_poke(partition + at, SMEM_CANARY | item << 16);
 	smem_poke(partition + at + 4, item_size);
-	smem_poke(partition + at + 8, item_size - (uint32_t)sizeof(struct smp2p));
+	smem_poke(partition + at + 8, item_size - raw_size);
 	smem_poke(partition + at + 12, 0);
 	hakios_barrier();
 	smem_poke(partition + __offsetof(struct smem_partition, free_uncached), at + need_bytes);
@@ -1207,6 +1211,425 @@ out:
 	wr(smem_lock.base + LOCK_OWNER, 0);
 	lck_mtx_unlock(&hakios_smem_alloc_lock);
 	return made;
+}
+
+/* ---- Oplus SMEM_SENSOR (item 130) devinfo for SLPI ---------------------------------------------- */
+
+#define ITEM_OPLUS_SENSOR        130u
+#define OPLUS_SENSOR_REG_NUM     10
+#define OPLUS_SENSOR_PARAM_NUM   25
+#define OPLUS_SENSOR_FEAT_NUM    10
+#define OPLUS_SENSOR_SRC_NEW     3
+#define OPLUS_SENSOR_SRC_OLD     2
+#define OPLUS_SENSOR_NUM         11
+#define OPLUS_ALGO_PARAM_NUM     15
+#define OPLUS_ALGO_FEAT_NUM      5
+#define OPLUS_ALGO_NUM           8
+#define OPLUS_DEFAULT_CFG        0xffu
+
+enum {
+	OPLUS_SID_ACCEL      = 0,
+	OPLUS_SID_GYRO       = 1,
+	OPLUS_SID_MAG        = 2,
+	OPLUS_SID_LIGHT      = 3,
+	OPLUS_SID_PROXIMITY  = 4,
+	OPLUS_SID_SAR        = 5,
+	OPLUS_SID_CCT        = 6,
+	OPLUS_SID_CCT_REAR   = 7,
+	OPLUS_SID_BAROMETER  = 8,
+	OPLUS_SID_SARS       = 9,
+	OPLUS_SID_LIGHT_REAR = 10,
+};
+
+enum {
+	OPLUS_AID_PICKUP_DETECT = 0,
+	OPLUS_AID_LUX_AOD       = 1,
+	OPLUS_AID_TP_GESTURE    = 2,
+	OPLUS_AID_FP_DISPLAY    = 3,
+	OPLUS_AID_FREE_FALL     = 4,
+	OPLUS_AID_CAM_PROTECT   = 5,
+	OPLUS_AID_MAG_FUSION    = 6,
+	OPLUS_AID_MEASUREMENT   = 7,
+};
+
+struct oplus_sensor_feature {
+	int32_t reg[OPLUS_SENSOR_REG_NUM];
+	int32_t parameter[OPLUS_SENSOR_PARAM_NUM];
+	int32_t feature[OPLUS_SENSOR_FEAT_NUM];
+};
+
+struct oplus_sensor_hw {
+	uint8_t sensor_name;
+	uint8_t bus_number;
+	uint8_t direction;
+	uint8_t irq_number;
+	struct oplus_sensor_feature feature;
+};
+
+struct oplus_sensor_vector {
+	int32_t sensor_id;
+	struct oplus_sensor_hw hw[OPLUS_SENSOR_SRC_NEW];
+};
+
+struct oplus_sensor_vector_old {
+	int32_t sensor_id;
+	struct oplus_sensor_hw hw[OPLUS_SENSOR_SRC_OLD];
+};
+
+struct oplus_sensor_algorithm {
+	int32_t sensor_id;
+	int32_t parameter[OPLUS_ALGO_PARAM_NUM];
+	int32_t feature[OPLUS_ALGO_FEAT_NUM];
+};
+
+struct oplus_sensor_info {
+	int32_t magic_num;
+	struct oplus_sensor_vector s_vector[OPLUS_SENSOR_NUM];
+	struct oplus_sensor_algorithm a_vector[OPLUS_ALGO_NUM];
+};
+
+struct oplus_sensor_info_old {
+	int32_t magic_num;
+	struct oplus_sensor_vector_old s_vector[OPLUS_SENSOR_NUM];
+	struct oplus_sensor_algorithm a_vector[OPLUS_ALGO_NUM];
+};
+
+_Static_assert(sizeof(struct oplus_sensor_info) == 6792, "oplus_sensor_info layout mismatch");
+_Static_assert(sizeof(struct oplus_sensor_info_old) == 4768, "oplus_sensor_info_old layout mismatch");
+
+struct smem_legacy_entry {
+	uint32_t allocated;
+	uint32_t offset;
+	uint32_t size;
+	uint32_t aux_base;
+};
+
+#define SMEM_LEGACY_FREE_OFFSET  0xc4u
+#define SMEM_LEGACY_AVAILABLE    0xc8u
+#define SMEM_LEGACY_TOC_OFFSET   0xd0u
+#define SMEM_LEGACY_ITEM_COUNT   512u
+
+static struct oplus_sensor_hw *
+oplus_hw_slot(void *base, bool old_layout, int32_t sid, unsigned idx)
+{
+	if (old_layout) {
+		struct oplus_sensor_info_old *info = base;
+
+		info->s_vector[sid].sensor_id = sid;
+		return &info->s_vector[sid].hw[idx];
+	} else {
+		struct oplus_sensor_info *info = base;
+
+		info->s_vector[sid].sensor_id = sid;
+		return &info->s_vector[sid].hw[idx];
+	}
+}
+
+static struct oplus_sensor_algorithm *
+oplus_algo_slot(void *base, bool old_layout, int32_t aid)
+{
+	struct oplus_sensor_algorithm *algo;
+
+	if (old_layout) {
+		algo = &((struct oplus_sensor_info_old *)base)->a_vector[aid];
+	} else {
+		algo = &((struct oplus_sensor_info *)base)->a_vector[aid];
+	}
+	algo->sensor_id = aid;
+	return algo;
+}
+
+static void
+oplus_fill_lemonadep_sensors(void *base, bool old_layout)
+{
+	static const int32_t mag0_param[18] = {
+		10000, 0, 0, 0, 0, 0, 0, 0, 10000, 0, 0, 0, 0, 0, 0, 0, 10000, 0,
+	};
+	static const int32_t mag1_param[18] = {
+		0x26af, 0, 0x4a8, 0, 0x2c6, 1, 0x203, 0, 0x2878, 0, 4, 1, 0x10d, 0, 0x5d0, 1, 0x2ca6, 0,
+	};
+	static const int32_t sar0_param[18] = {
+		0x24, 0x47, 0x27, 0x14, 0x28, 0x3d, 0x29, 0x37, 0x2a, 0x1f, 0x40, 0x0b, 0x41, 0x0b, 0x45, 0x23, 0x11, 0x27,
+	};
+	static const int32_t sars0_param[18] = {
+		0x24, 0x47, 0x27, 0x14, 0x28, 0x1f, 0x29, 0x37, 0x2a, 0x3d, 0x40, 0x0b, 0x41, 0x0b, 0x45, 0x23, 0x11, 0x27,
+	};
+	struct oplus_sensor_hw *hw;
+	struct oplus_sensor_algorithm *algo;
+
+	/* gsensor@0 (BMI260) and gsensor@1 (ICM4X6XX) */
+	hw = oplus_hw_slot(base, old_layout, OPLUS_SID_ACCEL, 0);
+	hw->sensor_name = 0x08;
+	hw->bus_number = OPLUS_DEFAULT_CFG;
+	hw->direction = 4;
+	hw->irq_number = OPLUS_DEFAULT_CFG;
+	hw->feature.feature[0] = 0;
+
+	hw = oplus_hw_slot(base, old_layout, OPLUS_SID_ACCEL, 1);
+	hw->sensor_name = 0x20;
+	hw->bus_number = OPLUS_DEFAULT_CFG;
+	hw->direction = 0;
+	hw->irq_number = OPLUS_DEFAULT_CFG;
+	hw->feature.feature[0] = 0;
+
+	/* msensor@0 (AKM09918) and msensor@1 (MMC5603) */
+	hw = oplus_hw_slot(base, old_layout, OPLUS_SID_MAG, 0);
+	hw->sensor_name = 0x01;
+	hw->bus_number = OPLUS_DEFAULT_CFG;
+	hw->direction = 1;
+	hw->irq_number = OPLUS_DEFAULT_CFG;
+	memcpy(hw->feature.parameter, mag0_param, sizeof(mag0_param));
+
+	hw = oplus_hw_slot(base, old_layout, OPLUS_SID_MAG, 1);
+	hw->sensor_name = 0x02;
+	hw->bus_number = OPLUS_DEFAULT_CFG;
+	hw->direction = 1;
+	hw->irq_number = OPLUS_DEFAULT_CFG;
+	memcpy(hw->feature.parameter, mag1_param, sizeof(mag1_param));
+
+	/* lsensor@0 (ambient light) */
+	hw = oplus_hw_slot(base, old_layout, OPLUS_SID_LIGHT, 0);
+	hw->sensor_name = 0x08;
+	hw->bus_number = OPLUS_DEFAULT_CFG;
+	hw->direction = OPLUS_DEFAULT_CFG;
+	hw->irq_number = OPLUS_DEFAULT_CFG;
+	hw->feature.feature[0] = 1;
+	hw->feature.feature[1] = 0;
+	hw->feature.feature[2] = 0;
+	hw->feature.feature[3] = 1000;
+	hw->feature.feature[4] = 0;
+	hw->feature.feature[5] = 10;
+	hw->feature.feature[6] = 1057;
+	hw->feature.parameter[6] = 1001;
+
+	/* psensor@0 (proximity, bus 5, irq 89) */
+	hw = oplus_hw_slot(base, old_layout, OPLUS_SID_PROXIMITY, 0);
+	hw->sensor_name = 0x01;
+	hw->bus_number = 5;
+	hw->direction = OPLUS_DEFAULT_CFG;
+	hw->irq_number = 0x59;
+	hw->feature.feature[0] = 1;
+	hw->feature.feature[1] = 0xa28;
+	hw->feature.feature[2] = 0;
+	hw->feature.reg[0] = 4;
+	hw->feature.reg[1] = 0x01;
+	hw->feature.reg[2] = 0x31;
+	hw->feature.reg[3] = 0x03;
+	hw->feature.reg[4] = 0x60;
+
+	/* ssensor@0 (SAR) */
+	hw = oplus_hw_slot(base, old_layout, OPLUS_SID_SAR, 0);
+	hw->sensor_name = 0x01;
+	hw->bus_number = OPLUS_DEFAULT_CFG;
+	hw->direction = OPLUS_DEFAULT_CFG;
+	hw->irq_number = OPLUS_DEFAULT_CFG;
+	memcpy(hw->feature.parameter, sar0_param, sizeof(sar0_param));
+
+	/* cctrsensor@0 (rear CCT/RGB/flicker) */
+	hw = oplus_hw_slot(base, old_layout, OPLUS_SID_CCT_REAR, 0);
+	hw->sensor_name = 0x01;
+	hw->bus_number = 1;
+	hw->direction = OPLUS_DEFAULT_CFG;
+	hw->irq_number = OPLUS_DEFAULT_CFG;
+	hw->feature.feature[0] = 1;
+	hw->feature.feature[1] = 7;
+	hw->feature.feature[2] = 0;
+	hw->feature.feature[3] = 25;
+	hw->feature.feature[4] = 2;
+	hw->feature.parameter[0] = 1;
+
+	/* bsensor@0 and bsensor@1 (barometer) */
+	hw = oplus_hw_slot(base, old_layout, OPLUS_SID_BAROMETER, 0);
+	hw->sensor_name = 0x01;
+	hw->bus_number = OPLUS_DEFAULT_CFG;
+	hw->direction = OPLUS_DEFAULT_CFG;
+	hw->irq_number = OPLUS_DEFAULT_CFG;
+
+	hw = oplus_hw_slot(base, old_layout, OPLUS_SID_BAROMETER, 1);
+	hw->sensor_name = 0x02;
+	hw->bus_number = OPLUS_DEFAULT_CFG;
+	hw->direction = OPLUS_DEFAULT_CFG;
+	hw->irq_number = OPLUS_DEFAULT_CFG;
+
+	/* sdsensor@0 (downward SAR) */
+	hw = oplus_hw_slot(base, old_layout, OPLUS_SID_SARS, 0);
+	hw->sensor_name = 0x01;
+	hw->bus_number = OPLUS_DEFAULT_CFG;
+	hw->direction = OPLUS_DEFAULT_CFG;
+	hw->irq_number = OPLUS_DEFAULT_CFG;
+	memcpy(hw->feature.parameter, sars0_param, sizeof(sars0_param));
+
+	/* Virtual algorithms */
+	algo = oplus_algo_slot(base, old_layout, OPLUS_AID_PICKUP_DETECT);
+	algo->feature[0] = 1;
+	algo->parameter[0] = 0;
+
+	algo = oplus_algo_slot(base, old_layout, OPLUS_AID_LUX_AOD);
+	algo->parameter[0] = 12;
+	algo->parameter[1] = 50;
+	algo->parameter[2] = 0;
+
+	algo = oplus_algo_slot(base, old_layout, OPLUS_AID_FP_DISPLAY);
+	algo->parameter[0] = 0;
+
+	(void)oplus_algo_slot(base, old_layout, OPLUS_AID_FREE_FALL);
+}
+
+static bool
+smem_legacy_alloc_item(uint32_t item, uint32_t raw_size, uint32_t *offset_out, uint32_t *size_out, bool *existed_out)
+{
+	struct smem_legacy_entry entry;
+	uint32_t toc_at, owner = ~0u, free_off = 0, avail = 0, aligned;
+	bool ok = false;
+
+	if (item >= SMEM_LEGACY_ITEM_COUNT) {
+		return false;
+	}
+	toc_at = SMEM_LEGACY_TOC_OFFSET + item * (uint32_t)sizeof(entry);
+	aligned = (raw_size + 7u) & ~7u;
+
+	lck_mtx_lock(&hakios_smem_alloc_lock);
+	need(&smem_lock);
+	for (uint32_t ms = 0; ms <= 1000; ms++) {
+		wr(smem_lock.base + LOCK_OWNER, LOCK_US);
+		owner = rd(smem_lock.base + LOCK_OWNER);
+		if (owner == LOCK_US) {
+			break;
+		}
+		sleep_ms(1);
+	}
+	if (owner != LOCK_US) {
+		printf("slpi: %u: SMEM hardware lock held by %u\n", step, owner);
+		lck_mtx_unlock(&hakios_smem_alloc_lock);
+		return false;
+	}
+	if (!smem_peek(toc_at, &entry, sizeof(entry))) {
+		goto out;
+	}
+	if (entry.allocated != 0) {
+		if (entry.offset > SMEM_SIZE || entry.size > SMEM_SIZE - entry.offset) {
+			goto out;
+		}
+		*offset_out = entry.offset;
+		*size_out = entry.size;
+		*existed_out = true;
+		ok = true;
+		goto out;
+	}
+	if (!smem_peek(SMEM_LEGACY_FREE_OFFSET, &free_off, sizeof(free_off)) ||
+	    !smem_peek(SMEM_LEGACY_AVAILABLE, &avail, sizeof(avail))) {
+		goto out;
+	}
+	if (aligned > avail || free_off > SMEM_SIZE || aligned > SMEM_SIZE - free_off) {
+		goto out;
+	}
+	smem_poke(toc_at + 4, free_off);
+	smem_poke(toc_at + 8, aligned);
+	smem_poke(toc_at + 12, 0);
+	hakios_barrier();
+	smem_poke(toc_at + 0, 1);
+	smem_poke(SMEM_LEGACY_FREE_OFFSET, free_off + aligned);
+	smem_poke(SMEM_LEGACY_AVAILABLE, avail - aligned);
+	hakios_barrier();
+	*offset_out = free_off;
+	*size_out = aligned;
+	*existed_out = false;
+	ok = true;
+out:
+	wr(smem_lock.base + LOCK_OWNER, 0);
+	lck_mtx_unlock(&hakios_smem_alloc_lock);
+	return ok;
+}
+
+static bool
+oplus_sensor_devinfo_publish(void)
+{
+	struct hakios_smem area = smem_area();
+	struct smem_item found;
+	uint32_t cacheline = 0, part_size = 0, global_part;
+	uint32_t at = 0, item_bytes = 0, write_bytes = 0;
+	bool existed = false, old_layout = false;
+	const char *where = "global";
+	uint8_t *buf = NULL;
+	uint8_t acc_name = 0, mag_name = 0, als_name = 0, ps_bus = 0;
+
+	global_part = smem_partition(SMEM_GLOBAL, SMEM_GLOBAL, &cacheline, &part_size);
+	if (global_part != 0) {
+		if (hakios_smem_items_of(&area, global_part, cacheline, &found, 1, ITEM_OPLUS_SENSOR) != 0) {
+			existed = true;
+			at = found.offset;
+			item_bytes = found.size;
+		} else {
+			if (!smem_item_make(global_part, ITEM_OPLUS_SENSOR, sizeof(struct oplus_sensor_info))) {
+				tell("slpi: SMEM_SENSOR (130): failed to allocate in global partition\n");
+				return false;
+			}
+			if (hakios_smem_items_of(&area, global_part, cacheline, &found, 1, ITEM_OPLUS_SENSOR) == 0) {
+				tell("slpi: SMEM_SENSOR (130): missing after global partition allocation\n");
+				return false;
+			}
+			at = found.offset;
+			item_bytes = found.size;
+		}
+	} else {
+		where = "legacy";
+		if (!smem_legacy_alloc_item(ITEM_OPLUS_SENSOR, sizeof(struct oplus_sensor_info),
+		    &at, &item_bytes, &existed)) {
+			tell("slpi: SMEM_SENSOR (130): failed to locate or allocate in legacy SMEM\n");
+			return false;
+		}
+	}
+
+	if (item_bytes == sizeof(struct oplus_sensor_info)) {
+		old_layout = false;
+		write_bytes = sizeof(struct oplus_sensor_info);
+	} else if (item_bytes == sizeof(struct oplus_sensor_info_old)) {
+		old_layout = true;
+		write_bytes = sizeof(struct oplus_sensor_info_old);
+	} else {
+		tell("slpi: SMEM_SENSOR (130): unexpected size %u B at %#lx, skipping\n",
+		    item_bytes, SMEM_PHYS + at);
+		return false;
+	}
+
+	buf = kalloc_data(write_bytes, Z_WAITOK | Z_ZERO);
+	if (buf == NULL) {
+		tell("slpi: SMEM_SENSOR (130): out of memory allocating %u B\n", write_bytes);
+		return false;
+	}
+	oplus_fill_lemonadep_sensors(buf, old_layout);
+	for (uint32_t off = 0; off < write_bytes; off += 4) {
+		uint32_t word;
+
+		memcpy(&word, buf + off, sizeof(word));
+		smem_poke(at + off, word);
+	}
+	hakios_barrier();
+	kfree_data(buf, write_bytes);
+
+	if (old_layout) {
+		smem_peek(at + __offsetof(struct oplus_sensor_info_old, s_vector[OPLUS_SID_ACCEL].hw[1].sensor_name),
+		    &acc_name, sizeof(acc_name));
+		smem_peek(at + __offsetof(struct oplus_sensor_info_old, s_vector[OPLUS_SID_MAG].hw[1].sensor_name),
+		    &mag_name, sizeof(mag_name));
+		smem_peek(at + __offsetof(struct oplus_sensor_info_old, s_vector[OPLUS_SID_LIGHT].hw[0].sensor_name),
+		    &als_name, sizeof(als_name));
+		smem_peek(at + __offsetof(struct oplus_sensor_info_old, s_vector[OPLUS_SID_PROXIMITY].hw[0].bus_number),
+		    &ps_bus, sizeof(ps_bus));
+	} else {
+		smem_peek(at + __offsetof(struct oplus_sensor_info, s_vector[OPLUS_SID_ACCEL].hw[1].sensor_name),
+		    &acc_name, sizeof(acc_name));
+		smem_peek(at + __offsetof(struct oplus_sensor_info, s_vector[OPLUS_SID_MAG].hw[1].sensor_name),
+		    &mag_name, sizeof(mag_name));
+		smem_peek(at + __offsetof(struct oplus_sensor_info, s_vector[OPLUS_SID_LIGHT].hw[0].sensor_name),
+		    &als_name, sizeof(als_name));
+		smem_peek(at + __offsetof(struct oplus_sensor_info, s_vector[OPLUS_SID_PROXIMITY].hw[0].bus_number),
+		    &ps_bus, sizeof(ps_bus));
+	}
+	tell("slpi: SMEM_SENSOR (130): %s %u B (%s) at %#lx (verify acc=%#x mag=%#x als=%#x ps_bus=%u)\n",
+	    existed ? "updated" : "allocated", write_bytes, where, SMEM_PHYS + at,
+	    acc_name, mag_name, als_name, ps_bus);
+	return true;
 }
 
 static void glink_reset(void);
@@ -1225,7 +1648,7 @@ step_our_item(void)
 	}
 	our_item = our_item_find();
 	if (our_item == 0) {
-		if (!our_item_make(partition)) {
+		if (!smem_item_make(partition, ITEM_SMP2P_OURS, sizeof(struct smp2p))) {
 			return false;
 		}
 		our_item = our_item_find();
@@ -1256,6 +1679,9 @@ step_our_item(void)
 		return false;
 	}
 	show_words("our item (430) reads back", &ours);
+	if (hakios_board()->slpi.oplus_sensor_devinfo) {
+		(void)oplus_sensor_devinfo_publish();
+	}
 	glink_reset();
 	return true;
 }

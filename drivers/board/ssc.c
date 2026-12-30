@@ -974,6 +974,9 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
 			for (unsigned s = 0; s < HAKIOS_MOTION_SENSORS; s++) {
 				if (!ssc.sensor[s].found) {
 					ask_lookup(kinds[s].type, true);
+					if (s == HAKIOS_MOTION_PICKUP) {
+						ask_lookup("pick_up_motion", true);
+					}
 				}
 			}
 		}
