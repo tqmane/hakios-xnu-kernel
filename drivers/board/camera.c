@@ -2256,6 +2256,8 @@ titan_put(const struct hakios_cc *cc, uint32_t offset, uint32_t value, uint32_t 
 
 static struct hakios_cc titan_camcc = { .name = "camcc", .put = titan_put }, titan_gcc = { .name = "gcc", .put = titan_put };
 static struct hakios_cc_journal titan_clocks;
+static bool sm8350_core_ahb_touched;
+static uint32_t sm8350_core_ahb_was;
 
 static bool
 clocks_up(void)
@@ -2300,14 +2302,18 @@ clocks_up(void)
 	}
 	if (camera_is_sm8350()) {
 		if (!hakios_cc_branch_on(&titan_clocks, &titan_camcc, CAMERA.ife_ahb_branch, "ife_lite_ahb") ||
-		    !hakios_cc_branch_on(&titan_clocks, &titan_camcc, CAMERA.ife_axi_branch, "ife_lite_axi") ||
-		    !hakios_cc_branch_on_checked(&titan_clocks, &titan_camcc, 0xc12c, "core_ahb", false)) {
+		    !hakios_cc_branch_on(&titan_clocks, &titan_camcc, CAMERA.ife_axi_branch, "ife_lite_axi")) {
 			give_up("a clock that does not come on");
 			return false;
 		}
+		sm8350_core_ahb_was = rd(camcc + 0xc12c);
+		wr(camcc + 0xc12c, sm8350_core_ahb_was | 1u);
+		hakios_barrier();
+		sm8350_core_ahb_touched = true;
 		spin_us(10);
+		say("camera: core_ahb (0xc12c): %#x -> %#x\n", sm8350_core_ahb_was, rd(camcc + 0xc12c));
 		say("camera: the camera's clocks on (%u RCGs, %u branches)\n", (unsigned)(sizeof(rcgs) / sizeof(rcgs[0])),
-		    (unsigned)(sizeof(branches) / sizeof(branches[0])) + 3);
+		    (unsigned)(sizeof(branches) / sizeof(branches[0])) + 2);
 		return true;
 	}
 	say("camera: the camera's clocks on (%u RCGs, %u branches)\n", (unsigned)(sizeof(rcgs) / sizeof(rcgs[0])),
@@ -2319,6 +2325,11 @@ clocks_up(void)
 static void
 clocks_down(void)
 {
+	if (sm8350_core_ahb_touched) {
+		wr(camcc + 0xc12c, sm8350_core_ahb_was);
+		hakios_barrier();
+		sm8350_core_ahb_touched = false;
+	}
 	(void)hakios_cc_undo(&titan_clocks);
 	say("camera: the camera's clocks off\n");
 }
