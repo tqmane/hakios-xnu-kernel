@@ -116,6 +116,7 @@ static void *(*derived_storage)(CMBaseObjectRef);
 static CMBaseClassID (*device_class_id)(void);
 static CMBaseClassID (*stream_class_id)(void);
 static CFStringRef port_back;           /* kFigCapturePortType_BackFacingCamera */
+static CFStringRef port_super_wide;     /* kFigCapturePortType_BackFacingSuperWideCamera */
 static CFStringRef port_front;          /* kFigCapturePortType_FrontFacingCamera */
 
 /*
@@ -162,6 +163,8 @@ find_functions(void)
 	stream_class_id = dlsym(RTLD_DEFAULT, "FigCaptureStreamGetClassID");
 	port = dlsym(RTLD_DEFAULT, "kFigCapturePortType_BackFacingCamera");
 	port_back = port != NULL ? *port : NULL;
+	port = dlsym(RTLD_DEFAULT, "kFigCapturePortType_BackFacingSuperWideCamera");
+	port_super_wide = port != NULL ? *port : NULL;
 	port = dlsym(RTLD_DEFAULT, "kFigCapturePortType_FrontFacingCamera");
 	port_front = port != NULL ? *port : NULL;
 	port = dlsym(RTLD_DEFAULT, "kFigCaptureSampleBufferAttachmentKey_MetadataDictionary");
@@ -459,8 +462,11 @@ static const char *const output_names[OUTPUTS] = { "PrimaryScaler", "SecondarySc
  * start with its own sensor's (see worker()).
  */
 
+enum cam_kind { CAM_BACK, CAM_SUPER_WIDE, CAM_FRONT };
+#define MAX_STREAMS 3
+
 static const struct camera {
-	bool            front;          /* the front camera (else the back one) */
+	enum cam_kind   kind;
 	const char      *name, *unique_id;
 	double          focal_length, f_number, pixel_size, fov;
 	struct fmt      formats[FORMATS];       /* those there are (width 0 after the last) */
@@ -480,33 +486,35 @@ static const struct camera {
 	 * (28.11). 0: 1.
 	 */
 	double          base_zoom;
-} cameras[2] = {
+} cameras[] = {
 #ifdef HAKIOS_IOS27
 	/*
 	 * Darwin 26/27: the identity is an iPhone 11 (iPhone12,1), so the formats are N104's, from
 	 * CMCapture.framework/N104/AVCaptureSession.plist: "Photo", "Video-FullSensor-FES-30" (1080p and 720p at
 	 * 30 and the High preset), "Video-60" (back) or "Video-30" (front: UHD). None of D22's would match.
 	 */
-	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.25, 1.8, 1.4, 68.0,
+	{ CAM_BACK, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.25, 1.8, 1.4, 68.0,
 	  { { 4224, 3168, 60, true, 0, 0, 4032, 3024 }, { 4224, 3168, 30, true, 2304, 1728, 4224, 2376 },
 	    { 4224, 2384, 60, true, 0, 0, 4224, 2376 } }, 0x0503, 2.0 },  /* N104's DefaultSensorIDs; the ultra-wide's 0.5x */
-	{ true, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.71, 2.2, 1.0, 70.0,
+	{ CAM_SUPER_WIDE, "Back Ultra Wide Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:5", 1.54, 2.4, 1.0, 115.0,
+	  { { 4224, 3024, 30, true, 0, 0, 4032, 3024 }, { 4224, 3024, 30, true, 2304, 1648, 4224, 2376 },
+	    { 4224, 2384, 60, true, 0, 0, 4224, 2376 } }, 0x0372, 1.0 },
+	{ CAM_FRONT, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.71, 2.2, 1.0, 70.0,
 	  { { 4032, 3024, 30, true, 0, 0, 4032, 3024 }, { 4032, 3024, 30, true, 2112, 1584, 4032, 2268 },
 	    { 4032, 2272, 30, true, 0, 0, 4032, 2268 } }, 0x0514, 1.0 },
 #else
-	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.0, 1.8, 1.22, 65.0,
+	{ CAM_BACK, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.0, 1.8, 1.22, 65.0,
 	  { { 4032, 3024, 30 }, { 4224, 2376, 60 } } },        /* "Photo", "Video-60" */
-	{ true, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.87, 2.2, 1.0, 70.0,
+	{ CAM_FRONT, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.87, 2.2, 1.0, 70.0,
 	  { { 3088, 2320, 30 }, { 3840, 2160, 30 } } },        /* "Photo", "Video-30" */
 #endif
 };
 
-/* the kernel's sensor whose frames a camera shows: the board's; a phone with no front camera gives the back one's */
+struct stream;
+
+/* the kernel's sensor whose frames a camera shows: the board's; a phone with no front/ultrawide/tele falls back to the back one's */
 static uint32_t
-sensor_of(const struct camera *camera, const struct hakios_camera_frame *head)
-{
-	return camera->front && head->darwin_front != HAKIOS_CAMERA_NONE ? head->darwin_front : head->darwin_back;
-}
+sensor_of(const struct stream *s, const struct hakios_camera_frame *head);
 
 struct stream {
 	CFArrayRef      formats;
@@ -519,10 +527,13 @@ struct stream {
 	double          min_fps, max_fps;
 	float           zoom;           /* ZoomFactor: the picture is the middle 1/zoom of the sensor each way */
 	float           zoom_asked;     /* ...and the ZoomFactor itself, in the graph's units (cameras[].base_zoom) */
+	volatile bool   tele_active;    /* CAM_BACK optical 3.3x handoff to darwin_tele */
 	const struct camera *camera;
 	CFStringRef     port;
 	bool            af_now;         /* a focus asked for (AutoFocusNow and the like): a search at the next frame */
 	bool            af_locked;      /* LockAFNow: no search but one asked for */
+	volatile bool   af_manual_pending;
+	volatile uint32_t af_manual_dac;
 	float           af_window[4];   /* AFWindowParams: where to focus, as fractions of the frame (x0, y0, x1, y1) */
 	struct output   out[OUTPUTS];
 	pthread_mutex_t lock;
@@ -533,9 +544,29 @@ struct stream {
 	bool            worker_done;    /* the worker has ended, by itself or asked to: set by the worker alone, as it ends */
 	volatile bool   graph_running;  /* the capture graph has started this stream: frames may be given out */
 	int             torch;
+	int             flash_mode;     /* 0=off, 1=on, 2=auto */
+	float           torch_level;    /* 0..1 */
+	float           last_lux;
+	unsigned        flash_strobe_frames;
+	unsigned        af_assist_frames;
+	bool            flash_active;
 	uint64_t        frames, stills_given;
 	uint32_t        stills_pending;         /* photographs on their own queue, not made yet (still_queue) */
 };
+
+static uint32_t
+sensor_of(const struct stream *s, const struct hakios_camera_frame *head)
+{
+	switch (s->camera->kind) {
+	case CAM_FRONT:
+		return head->darwin_front != HAKIOS_CAMERA_NONE ? head->darwin_front : head->darwin_back;
+	case CAM_SUPER_WIDE:
+		return head->darwin_ultrawide != HAKIOS_CAMERA_NONE ? head->darwin_ultrawide : head->darwin_back;
+	case CAM_BACK:
+	default:
+		return s->tele_active && head->darwin_tele != HAKIOS_CAMERA_NONE ? head->darwin_tele : head->darwin_back;
+	}
+}
 
 static struct stream *
 stream_of(CMBaseObjectRef o)
@@ -575,7 +606,7 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		 * (a fixed focus) on the front one.
 		 */
 		put(info, "ModuleLensID", number_i(1));
-		put(info, "ModuleActuatorID", number_i(port_front != NULL && CFEqual(s->port, port_front) ? 0 : 1));
+		put(info, "ModuleActuatorID", number_i(s->camera->kind == CAM_BACK ? 1 : 0));
 		put(info, "ModuleIntegratorID", number_i(1));
 		value = info;
 	} else if (key_is(key, "UniqueID") || key_is(key, "ModelID")) {
@@ -594,7 +625,9 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		value = number_f(s->max_fps);
 	} else if (key_is(key, "Clock")) {
 		value = CFRetain(CMClockGetHostTimeClock());
-	} else if (key_is(key, "TorchLevel") || key_is(key, "ExposureBias")) {
+	} else if (key_is(key, "TorchLevel")) {
+		value = number_f(s->torch_level);
+	} else if (key_is(key, "ExposureBias")) {
 		value = number_f(0);
 	} else if (key_is(key, "VideoOutputConfigurations") || key_is(key, "VideoOutputsEnabled")) {
 		/*
@@ -672,8 +705,10 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 
 		value = CFArrayCreate(NULL, (const void **)&srgb, 1, &kCFTypeArrayCallBacks);
 		CFRelease(srgb);
-	} else if (key_is(key, "ColorSpace") || key_is(key, "DeviceOrientation") || key_is(key, "FlashMode")) {
+	} else if (key_is(key, "ColorSpace") || key_is(key, "DeviceOrientation")) {
 		value = number_i(0);
+	} else if (key_is(key, "FlashMode")) {
+		value = number_i(s->flash_mode);
 	} else if (key_is(key, "HasAutoFocusPositionSensor") || key_is(key, "HighCurrentTorchEnabled") ||
 	    key_is(key, "DeferAdditionOfAttachments")) {
 		value = CFRetain(kCFBooleanFalse);
@@ -788,10 +823,21 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		double base = s->camera->base_zoom > 0 ? s->camera->base_zoom : 1;
 
 		s->zoom_asked = (float)zoom;
-		zoom = zoom / base;
+		if (s->camera->kind == CAM_BACK && base >= 1.5) {
+			if (!s->tele_active && zoom >= 6.6) {
+				s->tele_active = true;
+				say("stream: zoom %.2fx -> optical 3.3x tele handoff", zoom);
+			} else if (s->tele_active && zoom < 6.0) {
+				s->tele_active = false;
+				say("stream: zoom %.2fx -> back to 1x wide", zoom);
+			}
+			zoom = s->tele_active ? zoom / 6.6 : zoom / base;
+		} else {
+			zoom = zoom / base;
+		}
 		zoom = !(zoom >= 1) ? 1 : zoom > MAX_ZOOM ? MAX_ZOOM : zoom;
 		if (fabs(zoom - s->zoom) >= 0.25 || (zoom == 1) != (s->zoom == 1)) {
-			say("stream: zoom %.2fx asked, %.2fx of the sensor", s->zoom_asked, zoom);
+			say("stream: zoom %.2fx asked, %.2fx of the sensor%s", s->zoom_asked, zoom, s->tele_active ? " (tele)" : "");
 		}
 		s->zoom = (float)zoom;
 		return 0;
@@ -866,8 +912,27 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		 */
 		pthread_mutex_lock(&s->lock);
 		s->stills_wanted++;
+		if (s->camera->kind != CAM_FRONT && s->torch_level <= 0.01f &&
+		    (s->flash_mode == 1 || (s->flash_mode == 2 && s->last_lux > 320.0f))) {
+			s->flash_strobe_frames = 4;
+		}
 		pthread_mutex_unlock(&s->lock);
 		say_once("stream: a photograph asked for", key, value);
+		return 0;
+	}
+	if (key_is(key, "FlashMode")) {
+		int64_t mode = 0;
+
+		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+			CFNumberGetValue(value, kCFNumberSInt64Type, &mode);
+		}
+		if (mode < 0) {
+			mode = 0;
+		} else if (mode > 2) {
+			mode = 2;
+		}
+		s->flash_mode = (int)mode;
+		say_once("stream: set", key, value);
 		return 0;
 	}
 	if (key_is(key, "VideoOutputsColorInfo")) {
@@ -900,10 +965,43 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			af_window(s, value);
 		} else if (key_is(key, "LockAFNow")) {
 			s->af_locked = true;
+		} else if (key_is(key, "ManualFocusNow")) {
+			double pos = 0.5;
+			bool have_pos = false;
+
+			if (value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+				CFTypeRef lp = CFDictionaryGetValue(value, CFSTR("lensPosition"));
+
+				if (lp != NULL && CFGetTypeID(lp) == CFNumberGetTypeID()) {
+					CFNumberGetValue(lp, kCFNumberDoubleType, &pos);
+					have_pos = true;
+				}
+			} else if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+				CFNumberGetValue(value, kCFNumberDoubleType, &pos);
+				have_pos = true;
+			}
+			if (have_pos) {
+				if (isnan(pos) || pos < 0.0) {
+					pos = 0.0;
+				} else if (pos > 1.0) {
+					pos = 1.0;
+				}
+				uint32_t dac = AF_NEAR + (uint32_t)(pos * (double)(AF_FAR - AF_NEAR) + 0.5);
+
+				s->af_manual_dac = dac;
+				s->af_manual_pending = true;
+				s->af_locked = true;
+			}
 		} else if (key_is(key, "AutoFocusNow") || key_is(key, "ContinuousAutoFocusNow") || key_is(key, "FocusNow") ||
 		    key_is(key, "PeakTrackingFocusNow")) {
 			s->af_locked = false;
 			s->af_now = true;
+			if (key_is(key, "AutoFocusNow") && s->camera->kind != CAM_FRONT &&
+			    s->torch_level <= 0.01f && s->flash_mode == 1 && s->last_lux > 350.0f) {
+				pthread_mutex_lock(&s->lock);
+				s->af_assist_frames = 10;
+				pthread_mutex_unlock(&s->lock);
+			}
 		}
 		return 0;
 	}
@@ -911,18 +1009,12 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 	return 0;
 }
 
-/* the flashlight: TorchLevel (0 to 1) as thousandths to the kernel's /dev/hakios-torch (torch=3) */
 static void
-torch_set(struct stream *s, CFTypeRef value)
+torch_write_raw(struct stream *s, uint32_t thousandths)
 {
-	float level = 0;
-	uint32_t thousandths;
-
-	if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
-		CFNumberGetValue(value, kCFNumberFloatType, &level);
+	if (thousandths > 1000) {
+		thousandths = 1000;
 	}
-	level = level < 0 ? 0 : level > 1 ? 1 : level;
-	thousandths = (uint32_t)(level * 1000 + 0.5f);
 	if (s->torch < 0) {
 		s->torch = open("/dev/hakios-torch", O_WRONLY);
 	}
@@ -931,6 +1023,21 @@ torch_set(struct stream *s, CFTypeRef value)
 	} else {
 		say("the flashlight at %u of 1000", thousandths);
 	}
+}
+
+/* the flashlight: TorchLevel (0 to 1) as thousandths to the kernel's /dev/hakios-torch (torch=3) */
+static void
+torch_set(struct stream *s, CFTypeRef value)
+{
+	float level = 0;
+
+	if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+		CFNumberGetValue(value, kCFNumberFloatType, &level);
+	}
+	level = level < 0 ? 0 : level > 1 ? 1 : level;
+	s->torch_level = level;
+	s->flash_active = level > 0.0f;
+	torch_write_raw(s, (uint32_t)(level * 1000 + 0.5f));
 }
 
 /* ---- the frames ------------------------------------------------------------------------------------- */
@@ -1090,7 +1197,9 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	 */
 	/* (in the units it asked in: the sensor's zoom times the camera's base, or what it asked when that was less) */
 	{
-		double base = st_of != NULL && st_of->camera->base_zoom > 0 ? st_of->camera->base_zoom : 1, asked = st_of != NULL ? st_of->zoom_asked : 0;
+		double base = st_of != NULL && st_of->tele_active ? 6.6 :
+		    (st_of != NULL && st_of->camera->base_zoom > 0 ? st_of->camera->base_zoom : 1);
+		double asked = st_of != NULL ? st_of->zoom_asked : 0;
 		double applied = isp->zoom * base;
 
 		md_put(m, MD_ZOOM, number_f(asked > 0 && asked < applied ? asked : applied));
@@ -1652,10 +1761,12 @@ worker(void *context)
 				}
 				continue;
 			}
-			if (head.sensor != sensor_of(s->camera, &head)) {
+			uint32_t want = sensor_of(s, &head);
+
+			if (head.sensor != want) {
 				/* another camera's frames (the kernel's last sensor): changed, and the next ones are this one's */
 				if (!switched) {
-					struct hakios_camera_command c = { .command = HAKIOS_CAMERA_SENSOR, .a = sensor_of(s->camera, &head), .b = ~0u };
+					struct hakios_camera_command c = { .command = HAKIOS_CAMERA_SENSOR, .a = want, .b = ~0u };
 
 					switched = true;
 					say("the kernel's frames are camera %u's: to %u, the %s", head.sensor, c.a, s->camera->name);
@@ -1663,6 +1774,7 @@ worker(void *context)
 				}
 				continue;
 			}
+			switched = false;
 			/*
 			 * (a header that no buffer is to be sized from, or whose frame the ISP would read past the end of: anything
 			 * but RAW10, too small, or lines too short for their pixels -- any stride of at least the width was taken
@@ -1696,7 +1808,11 @@ worker(void *context)
 		 */
 		if (n >= (ssize_t)sizeof(head) && !same_shape(f, &head)) {
 			say("the kernel's frames changed shape (%ux%u, camera %u): sized again", f->width, f->height, f->sensor);
-			free(buffer);
+			if (s->flash_active) {
+		torch_write_raw(s, 0);
+		s->flash_active = false;
+	}
+	free(buffer);
 			buffer = NULL;
 			continue;
 		}
@@ -1713,6 +1829,23 @@ worker(void *context)
 
 		const uint8_t *raw = buffer + f->header_bytes;
 		struct hakios_camera_command c;
+		uint32_t want_sensor = sensor_of(s, f);
+
+		if (f->sensor != want_sensor) {
+			struct hakios_camera_command sw = { .command = HAKIOS_CAMERA_SENSOR, .a = want_sensor, .b = ~0u };
+
+			say("switching active sensor from %u to %u (%s%s)", f->sensor, want_sensor, s->camera->name,
+			    s->tele_active ? " tele" : "");
+			(void)write(device, &sw, sizeof(sw));
+			free(buffer);
+			buffer = NULL;
+			switched = true;
+			tuned_for = ~0u;
+			lux = -1;
+			cct = -1;
+			memset(&af, 0, sizeof(af));
+			continue;
+		}
 
 		if (window_start == 0) window_start = r0;
 		t_wait += r0 - mark;
@@ -1729,11 +1862,22 @@ worker(void *context)
 		 */
 		lux = lux < 0 ? lux_index(&isp, f) : lux * 0.9f + lux_index(&isp, f) * 0.1f;
 		cct = cct < 0 ? colour_temperature(&isp) : cct * 0.97f + colour_temperature(&isp) * 0.03f;
+		s->last_lux = lux;
 		isp_tune(&isp, lux, cct);
 		isp.zoom = s->zoom;
 		isp.turned = f->upside_down;
 		if (isp_ae(&isp, f, &st, &c)) {
 			(void)write(device, &c, sizeof(c));
+		}
+		if (s->af_manual_pending) {
+			uint32_t dac = s->af_manual_dac;
+			struct hakios_camera_command fc = { .command = HAKIOS_CAMERA_FOCUS, .a = dac };
+
+			s->af_manual_pending = false;
+			(void)write(device, &fc, sizeof(fc));
+			af.at = af.target = dac;
+			af.state = AF_WATCH;
+			say("focus: manual DAC %u", dac);
 		}
 		if (s->af_now) {
 			s->af_now = false;
@@ -1747,6 +1891,31 @@ worker(void *context)
 		af_frame(device, &af, f, raw, s->af_window, s->af_locked);
 		t_af += mach_absolute_time() - a0;
 		s->frames++;
+
+		pthread_mutex_lock(&s->lock);
+		if (s->flash_strobe_frames > 0) {
+			if (!s->flash_active) {
+				s->flash_active = true;
+				torch_write_raw(s, 700);
+			}
+			s->flash_strobe_frames--;
+			if (s->flash_strobe_frames == 0 && s->torch_level <= 0.01f) {
+				torch_write_raw(s, 0);
+				s->flash_active = false;
+			}
+		} else if (s->af_assist_frames > 0) {
+			if (!s->flash_active) {
+				s->flash_active = true;
+				torch_write_raw(s, 300);
+			}
+			s->af_assist_frames--;
+			if ((af.state == AF_WATCH || s->af_assist_frames == 0) && s->torch_level <= 0.01f) {
+				s->af_assist_frames = 0;
+				torch_write_raw(s, 0);
+				s->flash_active = false;
+			}
+		}
+		pthread_mutex_unlock(&s->lock);
 
 		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, s->port, s);
 
@@ -1801,6 +1970,11 @@ worker(void *context)
 			n_out[i]++;
 			if (still) {
 				s->stills_wanted--;
+				if (s->flash_active && s->torch_level <= 0.01f) {
+					s->flash_strobe_frames = 0;
+					torch_write_raw(s, 0);
+					s->flash_active = false;
+				}
 				trace_frames = 90;
 				trace_from = mach_absolute_time();
 			}
@@ -1843,6 +2017,10 @@ worker(void *context)
 			    (double)f->gain / f->gain_unity, isp.digital, st.mean[1], isp.wb[0], isp.wb[2], lux, cct);
 		}
 	}
+	if (s->flash_active) {
+		torch_write_raw(s, 0);
+		s->flash_active = false;
+	}
 	free(buffer);
 	close(device);
 	if (isp.tuning != NULL) {
@@ -1862,7 +2040,7 @@ worker(void *context)
  * takes a moment to settle and the exposure longer), the second only when the graph starts the
  * stream itself (`graph` true, the FigCaptureStream start method).
  */
-static CMBaseObjectRef all_streams[2];  /* the device's, back and front */
+static CMBaseObjectRef all_streams[MAX_STREAMS];  /* the device's: back, (super-wide), front */
 /*
  * The starts and stops of both streams, one at a time, each whole: they come from the capture graph's threads,
  * the device's RequestStreams and the streams' finalizing, and a start stops the other stream's frames. Two at
@@ -1905,7 +2083,7 @@ stream_begin(CMBaseObjectRef o, bool graph)
 		return ERR_NOT_AVAILABLE;
 	}
 	/* one camera at a time: the kernel gives one sensor's frames (the other stream's worker stopped first) */
-	for (int i = 0; i < 2; i++) {
+	for (int i = 0; i < MAX_STREAMS; i++) {
 		struct stream *other = all_streams[i] != NULL && all_streams[i] != o ? stream_of(all_streams[i]) : NULL;
 
 		if (other != NULL && other->worker_started && !__atomic_load_n(&other->worker_done, __ATOMIC_ACQUIRE)) {
@@ -1952,6 +2130,12 @@ stream_stop_locked(CMBaseObjectRef o)
 	}
 	pthread_mutex_lock(&s->lock);
 	s->graph_running = false;
+	s->flash_strobe_frames = 0;
+	s->af_assist_frames = 0;
+	if (s->flash_active) {
+		torch_write_raw(s, 0);
+		s->flash_active = false;
+	}
 	for (int i = 0; i < OUTPUTS; i++) {
 		let_go(&s->out[i]);
 	}
@@ -2044,10 +2228,14 @@ stream_finalize(CMBaseObjectRef o)
 	/* (stopped and out of the streams' list in one go: the other stream's next start would look at it after it is freed) */
 	pthread_mutex_lock(&run_lock);
 	stream_stop_locked(o);
-	for (int i = 0; i < 2; i++) {
+	for (int i = 0; i < MAX_STREAMS; i++) {
 		if (all_streams[i] == o) {
 			all_streams[i] = NULL;
 		}
+	}
+	if (s->flash_active) {
+		torch_write_raw(s, 0);
+		s->flash_active = false;
 	}
 	pthread_mutex_unlock(&run_lock);
 	for (int i = 0; i < OUTPUTS; i++) {
@@ -2194,13 +2382,24 @@ device_request_streams(CMBaseObjectRef o, CFArrayRef streams, CFDictionaryRef op
 	 */
 	if (streams != NULL) {
 		CFIndex n = CFArrayGetCount(streams);
+		CMBaseObjectRef chosen = NULL;
 
 		for (CFIndex i = 0; i < n; i++) {
 			CMBaseObjectRef st = (CMBaseObjectRef)CFArrayGetValueAtIndex(streams, i);
 
-			if (st != NULL) {
-				(void)stream_begin(st, false);
+			if (st == NULL) {
+				continue;
 			}
+			if (chosen == NULL) {
+				chosen = st;
+			}
+			if (stream_of(st)->camera->kind == CAM_BACK) {
+				chosen = st;
+				break;
+			}
+		}
+		if (chosen != NULL) {
+			(void)stream_begin(chosen, false);
 		}
 	}
 	return 0;
@@ -2260,7 +2459,8 @@ OSStatus
 hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, CMBaseObjectRef *out)
 {
 	static bool found, usable;
-	CMBaseObjectRef device = NULL, stream[2];
+	CMBaseObjectRef device = NULL, stream[MAX_STREAMS] = { NULL };
+	CFIndex n_streams = 0;
 	struct device *d;
 
 	(void)options;
@@ -2271,30 +2471,49 @@ hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
 	if (!usable || out == NULL) {
 		return ERR_UNSUPPORTED;
 	}
-	if ((stream[0] = stream_create(allocator, &cameras[0], port_back)) == NULL) {
+	if ((stream[n_streams] = stream_create(allocator, &cameras[0], port_back)) == NULL) {
 		return ERR_UNSUPPORTED;
 	}
-	if ((stream[1] = stream_create(allocator, &cameras[1], port_front)) == NULL) {
-		CFRelease(stream[0]);
-		return ERR_UNSUPPORTED;
+	n_streams++;
+#ifdef HAKIOS_IOS27
+	if (port_super_wide != NULL) {
+		if ((stream[n_streams] = stream_create(allocator, &cameras[1], port_super_wide)) == NULL) {
+			goto fail;
+		}
+		n_streams++;
 	}
+	if ((stream[n_streams] = stream_create(allocator, &cameras[2], port_front)) == NULL) {
+		goto fail;
+	}
+	n_streams++;
+#else
+	if ((stream[n_streams] = stream_create(allocator, &cameras[1], port_front)) == NULL) {
+		goto fail;
+	}
+	n_streams++;
+#endif
 	if (derived_create(allocator, &device_vtable, device_class_id(), &device) != 0 || device == NULL) {
-		CFRelease(stream[0]);
-		CFRelease(stream[1]);
 		say("the device cannot be made");
-		return ERR_UNSUPPORTED;
+		goto fail;
 	}
 	d = derived_storage(device);
 	memset(d, 0, sizeof(*d));
-	d->streams = CFArrayCreate(NULL, (const void **)stream, 2, &kCFTypeArrayCallBacks);
+	d->streams = CFArrayCreate(NULL, (const void **)stream, n_streams, &kCFTypeArrayCallBacks);
 	pthread_mutex_lock(&run_lock);
-	all_streams[0] = stream[0];             /* (kept by the device's array) */
-	all_streams[1] = stream[1];
+	for (int i = 0; i < MAX_STREAMS; i++) {
+		all_streams[i] = i < n_streams ? stream[i] : NULL;  /* (kept by the device's array) */
+	}
 	pthread_mutex_unlock(&run_lock);
 	d->supported = supported(device_props, sizeof(device_props) / sizeof(device_props[0]));
-	CFRelease(stream[0]);
-	CFRelease(stream[1]);
+	for (CFIndex i = 0; i < n_streams; i++) {
+		CFRelease(stream[i]);
+	}
 	*out = device;
-	say("the device made: two streams, the back camera and the front one");
+	say("the device made: %ld streams (back%s, front)", (long)n_streams, n_streams == 3 ? ", ultra-wide" : "");
 	return 0;
+fail:
+	for (CFIndex i = 0; i < n_streams; i++) {
+		CFRelease(stream[i]);
+	}
+	return ERR_UNSUPPORTED;
 }

@@ -2980,7 +2980,7 @@ ife_config(uint64_t address, uint32_t stride, __unused uint32_t frame_bytes, uin
 		blk_put(ife, "IFE", BUS580_IRQ_MASK0, BUS580_WM0_DONE, false);
 		blk_put(ife, "IFE", BUS580_IRQ_MASK1, 0, false);
 		blk_put(ife, "IFE", IFE580_IRQ_MASK0, IFE580_BUS_TOP_IRQ, false);
-		blk_put(ife, "IFE", IFE580_IRQ_MASK1, IFE580_RDI0_SOF, false);
+		blk_put(ife, "IFE", IFE580_IRQ_MASK1, IFE580_RDI0_SOF | 0x2, false);
 		blk_put(ife, "IFE", WM0_580_BURST_LIMIT, 0xf, false);
 		blk_put(ife, "IFE", WM0_580_IMAGE_CFG_0, 0xffff, false);
 		blk_put(ife, "IFE", WM0_580_IMAGE_CFG_2, stride, false);
@@ -3697,6 +3697,7 @@ eeprom_read(uint8_t addr, uint16_t offset, uint8_t *buf, uint32_t len)
 }
 
 static bool ois_ldo_switched;
+static uint32_t ois_ldoc9_base;
 static bool ois_gpio_switched;
 static uint32_t ois_gpio_found_cfg, ois_gpio_found_io;
 static bool ois_active;
@@ -3741,7 +3742,7 @@ eeprom_probe_and_cache(void)
 		ec->awb_grgb = (uint16_t)(af_buf[10] | (af_buf[11] << 8));
 	}
 	if (strcmp(hw->chip, "IMX789") == 0) {
-		lsc_off = 0x2f20;
+		lsc_off = 0x05b0;
 	} else if (strcmp(hw->chip, "IMX766") == 0) {
 		lsc_off = 0x0620;
 	} else {
@@ -3840,6 +3841,13 @@ ois_down(void)
 		ldo_off(hw->ois_ldo);
 		ois_ldo_switched = false;
 	}
+	if (ois_ldoc9_base != 0) {
+		uint32_t addresses[3] = { ois_ldoc9_base + VRM_ENABLE, ois_ldoc9_base + VRM_MODE, ois_ldoc9_base + VRM_VOLTAGE };
+		uint32_t values[3] = { 0, 0, 0 };
+
+		(void)rpmh_write(3, addresses, values);
+		ois_ldoc9_base = 0;
+	}
 }
 
 static void
@@ -3857,12 +3865,35 @@ ois_up(void)
 	ois_bus.name = "the OIS cross-CCI";
 	ois_bus.pins.sda = hw->ois_sda;
 	ois_bus.pins.scl = hw->ois_scl;
+	if (camera_is_sm8350()) {
+		uint16_t levels[1];
+		unsigned count;
+		uint32_t base;
+
+		if ((base = rpmh_resource("ldoc9", levels, 1, &count)) != 0) {
+			uint32_t addresses[3] = { base + VRM_VOLTAGE, base + VRM_MODE, base + VRM_ENABLE };
+			uint32_t values[3] = { 2800, VRM_MODE_HPM, 1 };
+
+			if (rpmh_write(3, addresses, values) == RPMH_DONE) {
+				ois_ldoc9_base = base;
+			}
+		}
+		/* ldoc2 (1.8 V) is shared with SLPI: enable if needed, never turn off in ois_down(). */
+		if (hw->ois_kind == HAKIOS_OIS_LC898128 && (base = rpmh_resource("ldoc2", levels, 1, &count)) != 0) {
+			uint32_t addresses[3] = { base + VRM_VOLTAGE, base + VRM_MODE, base + VRM_ENABLE };
+			uint32_t values[3] = { 1800, VRM_MODE_HPM, 1 };
+
+			(void)rpmh_write(3, addresses, values);
+		}
+	}
 	if (hw->ois_ldo != 0 && !ldo_switched[hw->ois_ldo] && !ldo_was_on[hw->ois_ldo]) {
 		if (!ldo_on(hw->ois_ldo, 2800)) {
 			say("camera: OIS LDO%u failed to turn on: skipping OIS\n", hw->ois_ldo);
+			ois_down();
 			return;
 		}
 		ois_ldo_switched = true;
+		wait_ms(15);
 	}
 	if (hw->ois_gpio >= 0) {
 		unsigned pin = (unsigned)hw->ois_gpio;
@@ -3872,11 +3903,17 @@ ois_up(void)
 		ois_gpio_switched = true;
 		wr(GPIO_IO(pin), 2);
 		(void)tlmm_cfg_write(pin, CFG_OUTPUT | CFG_DRIVE_MA(2));
-		wait_ms(5);
+		wait_ms(15);
 	}
 	if (hw->ois_kind == HAKIOS_OIS_LC898124) {
-		if (!ois_write32(0xf000, 0x00000000u) || !ois_poll_ready()) {
+		if (!ois_write32(0xf000, 0x00000000u)) {
 			say("camera: OIS LC898124 (0x%02x) did not answer on gpio%u/%u\n", hw->ois_addr, hw->ois_sda, hw->ois_scl);
+			ois_down();
+			return;
+		}
+		wait_ms(20);
+		if (!ois_poll_ready()) {
+			say("camera: OIS LC898124 (0x%02x) did not become ready on gpio%u/%u\n", hw->ois_addr, hw->ois_sda, hw->ois_scl);
 			ois_down();
 			return;
 		}
@@ -4759,6 +4796,48 @@ place_written(int writing, int next)
 	return true;
 }
 
+static bool
+place_written_sm8350(int writing)
+{
+	if (place[writing].state != PLACE_WRITING) {
+		return false;
+	}
+	place[writing].state = PLACE_READY;
+	place[writing].sequence = darwin_frames_done;
+	place[writing].time = mach_absolute_time();
+	place[writing].exposure_lines = darwin_now.lines;
+	place[writing].gain = darwin_now.gain;
+	place[writing].frame_lines = darwin_now.frame_lines;
+	return true;
+}
+
+static int
+place_advance_sm8350(int *writing)
+{
+	int chosen = -1;
+
+	for (int i = 0; i < RING; i++) {
+		int c = (*writing + 1 + i) % RING;
+
+		if (c != *writing && place[c].state != PLACE_READING && (chosen < 0 || place[c].sequence < place[chosen].sequence)) {
+			chosen = c;
+		}
+	}
+	if (chosen < 0) {
+		for (int i = 0; i < RING; i++) {
+			if (place[i].state != PLACE_READING) {
+				chosen = i;
+				break;
+			}
+		}
+	}
+	if (chosen >= 0) {
+		*writing = chosen;
+		place[chosen].state = PLACE_WRITING;
+	}
+	return chosen;
+}
+
 static void
 place_started(int *writing, int *next)
 {
@@ -4956,9 +5035,20 @@ darwin_session(void)
 				darwin_next.from = 0;
 				darwin_longest_lines = darwin_now.frame_lines;  /* (the last written has taken over: none other is to come) */
 			}
-			(void)place_written(writing, next);
+			if (camera_is_sm8350()) {
+				(void)place_written_sm8350(writing);
+				int slot = place_advance_sm8350(&writing);
+
+				if (slot >= 0) {
+					ife_wm0_set_addr((uint32_t)(FRAME_ADDRESSES + (uint64_t)slot * ring_place_bytes));
+				} else {
+					darwin_writes_late++;
+				}
+			} else {
+				(void)place_written(writing, next);
+			}
 		}
-		if (sof) {
+		if (!camera_is_sm8350() && sof) {
 			place_started(&writing, &next);
 			if (next >= 0) {
 				ife_wm0_set_addr((uint32_t)(FRAME_ADDRESSES + (uint64_t)next * ring_place_bytes));
