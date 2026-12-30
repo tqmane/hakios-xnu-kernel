@@ -1226,6 +1226,7 @@ bring_up(void)
 			lx_tell("lx: failed to map PCIe BAR0 (0x60400000, 2 MiB)\n");
 			return (ENXIO);
 		}
+		ab->mem_ce = ab->mem;
 	} else {
 		ab->hw_rev = ATH11K_HW_WCN6750_HW10;
 	}
