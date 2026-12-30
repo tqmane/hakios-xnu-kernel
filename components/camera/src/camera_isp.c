@@ -187,8 +187,9 @@ isp_sharpness(const struct hakios_camera_frame *f, const uint8_t *raw, float x0,
 	float above[MAX_BLOCKS], here[MAX_BLOCKS];
 	double steps = 0, sum = 0;
 	uint32_t blocks_w, rows = 0, n = 0;
-	int r, b;
+	int r, b, blk[4];
 
+	isp_black_vec(NULL, f, blk);
 	cell_places(f->bayer, &r, &b);
 	cx1 = cx1 > cells_w ? cells_w : cx1;
 	cy1 = cy1 > cells_h ? cells_h : cy1;
@@ -621,9 +622,10 @@ render_line(const struct isp *isp, const struct hakios_camera_frame *f, const ui
     uint32_t row, uint8_t *rgb)
 {
 	uint32_t x0, y0, cw, ch, cells_w = f->width / 2, cells_h = f->height / 2;
-	int r, b;
+	int r, b, blk[4];
 	struct pipe p;
 
+	isp_black_vec(isp, f, blk);
 	crop(isp, f, width, height, &x0, &y0, &cw, &ch);
 	cell_places(f->bayer, &r, &b);
 	pipe_init(isp, &p);
@@ -657,7 +659,7 @@ render_line(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 				int v[4];
 				float w = (k & 1 ? tx : 1 - tx) * (k & 2 ? ty : 1 - ty);
 
-				cell(k & 2 ? t1 : t0, f->stride, k & 1 ? cx1 : cx0, v);
+				cell_b(k & 2 ? t1 : t0, f->stride, k & 1 ? cx1 : cx0, blk, v);
 				c[0] += w * v[r];
 				c[2] += w * v[b];
 				for (int j = 0; j < 4; j++) {
@@ -680,7 +682,7 @@ render_line(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 		uint32_t cx = (uint32_t)(at >> 16);
 		int v[4], g = 0;
 
-		cell(top, f->stride, cx, v);
+		cell_b(top, f->stride, cx, blk, v);
 		for (int j = 0; j < 4; j++) {
 			g += j != r && j != b ? v[j] : 0;
 		}
@@ -1401,8 +1403,9 @@ isp_lsc_from_flat(struct isp *isp, const struct hakios_camera_frame *f, const ui
 	uint32_t cells_w = f->width / 2, cells_h = f->height / 2, half_w = cells_w / (LSC_W - 1) / 2, half_h = cells_h / (LSC_H - 1) / 2;
 	float level[3][LSC_H][LSC_W], top[3] = { 0, 0, 0 };
 	uint32_t clipped = 0, seen = 0;
-	int r, b;
+	int r, b, blk[4];
 
+	isp_black_vec(isp, f, blk);
 	cell_places(f->bayer, &r, &b);
 	for (int gy = 0; gy < LSC_H; gy++) {
 		for (int gx = 0; gx < LSC_W; gx++) {
@@ -1418,7 +1421,7 @@ isp_lsc_from_flat(struct isp *isp, const struct hakios_camera_frame *f, const ui
 					if (cx < 0 || cy < 0 || cx >= (int)cells_w || cy >= (int)cells_h) {
 						continue;
 					}
-					cell(raw + (size_t)cy * 2 * f->stride, f->stride, (uint32_t)cx, v);
+					cell_b(raw + (size_t)cy * 2 * f->stride, f->stride, (uint32_t)cx, blk, v);
 					sum[0] += v[r];
 					sum[2] += v[b];
 					for (int j = 0; j < 4; j++) {
