@@ -73,6 +73,7 @@ enum {
 	HAKIOS_HAS_SPEAKER_TFA9874 = 1u << 25,  /* two NXP TFA9874 amplifiers on I2C + MI2S (board/speaker.c, board/sound.c) */
 	HAKIOS_HAS_MODEM_SM8350    = 1u << 26,  /* an SM8350's modem (pil_modem@8b800000, 256 MB, PAS 4, SMP2P 435/428) */
 	HAKIOS_HAS_SLPI            = 1u << 27,  /* a dedicated sensors DSP (SLPI: pil_slpi@88200000, PAS 12, SMEM PID 3, board/slpi.c) */
+	HAKIOS_HAS_CAMERA_SM8350   = 1u << 28,  /* cameras on an SM8350's Titan 580 blocks (board/camera.c) */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 };
 
@@ -88,6 +89,8 @@ enum {
 	HAKIOS_SUPPLY_NONE = 0,                 /* not switched: always on, or not there */
 	HAKIOS_SUPPLY_LDO  = 1,                 /* "ldoN MVmV": a regulator of the sensors' PMIC (a PM8008's LDO1 to LDO7), at a set point */
 	HAKIOS_SUPPLY_GPIO = 2,                 /* "gpioN MVmV USus": a fixed regulator that a pin of the SoC switches */
+	HAKIOS_SUPPLY_PMIC_GPIO = 3,            /* "pgpio0xNNN MVmV USus": a PMIC GPIO (SPMI PPID) switching a fixed regulator */
+	HAKIOS_SUPPLY_RPMH = 4,                 /* "rpmh:NAME MVmV": an RPMh VRM regulator (e.g. ldoc9) */
 };
 
 #define HAKIOS_CPU_GROUPS       4               /* groups of cores with a clock of their own, at most */
@@ -199,6 +202,8 @@ struct hakios_board {
 		    csiphy_timer_branch[HAKIOS_CAMERA_CLOCKS];
 		uint32_t slow_ahb_rcg, camnoc_axi_rcg, cphy_rx_rcg, ife_csid_rcg, ife_rcg;
 		uint32_t cpas_ahb_branch, camnoc_axi_branch, ife_csid_branch, ife_cphy_rx_branch, ife_branch;
+		uint32_t gdsc_clk_branch;       /* cam_cc_gdsc_clk (SM8350: 0xc148); 0: none */
+		uint32_t ife_ahb_branch, ife_axi_branch; /* cam_cc_ife_lite_ahb/axi_clk (SM8350: 0xc040/0xc044); 0: none */
 		/* ... and in the global clock controller (clocks { } gcc): the camera's bus and crystal clocks */
 		uint32_t gcc_ahb_branch, gcc_xo_branch, gcc_hf_axi_branch, gcc_sf_axi_branch;
 	} camera;
@@ -406,11 +411,12 @@ struct hakios_board {
 			char focus_supply[8];           /* the motor's supply, by its RPMh name, when it has to be switched on; "": none */
 			uint16_t focus_mv;              /* ... and its voltage */
 			struct hakios_camera_supply {
-				uint8_t kind;           /* HAKIOS_SUPPLY_NONE, _LDO (one of the PMIC's), _GPIO (a pin switches it) */
+				uint8_t kind;           /* HAKIOS_SUPPLY_NONE, _LDO, _GPIO, _PMIC_GPIO, _RPMH */
 				uint8_t ldo;            /* _LDO: which */
-				uint16_t mv;            /* the set point (for _GPIO: what the switched regulator gives) */
-				uint16_t gpio, ramp_us; /* _GPIO: the pin, active high, and how long the regulator takes */
-			} vana, vdig, vio;
+				uint16_t mv;            /* the set point (for _GPIO/_PMIC_GPIO: what the switched regulator gives) */
+				uint16_t gpio, ramp_us; /* _GPIO: TLMM pin, _PMIC_GPIO: SPMI PPID, active high, and ramp time */
+				char rpmh_name[8];      /* _RPMH: command database resource name */
+			} vana, vdig, vio, vaf, vcust1;
 		} sensors[4];
 	} cameras;
 

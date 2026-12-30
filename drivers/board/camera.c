@@ -135,6 +135,18 @@ enum {
 	REGS_OV16,                      /* OmniVision, 16-bit addresses: exposure 0x3500.., gain 0x3508, VTS 0x380e, hold 0x3208 */
 };
 /* the sensor chips this driver knows (tools/boards.py's CAMERA_CHIPS is this list's names) */
+static bool
+camera_is_sm8350(void)
+{
+	return hakios_board_has(HAKIOS_HAS_CAMERA_SM8350);
+}
+
+static bool
+pmic_reset_is_tlmm(void)
+{
+	return hakios_board()->cameras.pmic_reset < 0x100;
+}
+
 static const struct chip {
 	const char *    name;           /* as the board names it, and for the frames' header */
 	const char *    tab;            /* its module file, in fw/ of the small image (components/camera/tools/camsensor.py) */
@@ -148,6 +160,10 @@ static const struct chip {
 	{ "S5KHM2SD", "camera-s5khm2sd.tab", REGS_SMIA, 1, 2, true, 32, 0x800 },
 	{ "OV16A1Q", "camera-ov16a1q.tab", REGS_OV16, 3, 0, false, 0x100, 0xf80 },
 	{ "S5K4H7", "camera-s5k4h7.tab", REGS_SMIA, 1, 2, false, 32, 0x200 },
+	{ "IMX789", "camera-imx789.tab", REGS_SMIA, 3, 2, false, 0, 0x3f00 },
+	{ "IMX766", "camera-imx766.tab", REGS_SMIA, 3, 2, false, 0, 0x3f00 },
+	{ "OV08A10", "camera-ov08a10.tab", REGS_OV16, 3, 0, false, 0x100, 0x0f80 },
+	{ "IMX471", "camera-imx471.tab", REGS_SMIA, 3, 2, false, 0, 0x3c0 },
 };
 /* a sensor as the rest of this file works on it: the board's wiring, its chip's ways, its clocks' registers */
 struct sensor_hw {
@@ -157,7 +173,7 @@ struct sensor_hw {
 	unsigned        sda, scl, reset;
 	uint32_t        mclk_cmd, mclk_cbcr;
 	unsigned        mclk_pin;
-	struct hakios_camera_supply vana, vdig, vio;
+	struct hakios_camera_supply vana, vdig, vio, vaf, vcust1;
 	unsigned        csiphy;
 	uint32_t        phy_cbcr, timer_cmd, timer_cbcr;
 	uint8_t         regs, bayer, pattern_bayer;
@@ -211,6 +227,8 @@ sensors_from_board(void)
 		to->vana = wired->vana;
 		to->vdig = wired->vdig;
 		to->vio = wired->vio;
+		to->vaf = wired->vaf;
+		to->vcust1 = wired->vcust1;
 		to->focus_motor = wired->focus_motor != 0;
 		sensor_count = i + 1;
 	}
@@ -433,6 +451,10 @@ pgpio_put(uint8_t reg, uint8_t value, bool force)
 static void
 pgpio_find(void)
 {
+	if (pmic_reset_is_tlmm()) {
+		say("camera: PM8008i reset is TLMM gpio%u\n", PGPIO_ID);
+		return;
+	}
 	for (uint32_t n = 0; n < arb.channels; n++) {
 		uint32_t map = hakios_spmi_channel_map(&arb, n), owner;
 
@@ -489,13 +511,24 @@ pgpio_read_all(uint8_t *regs)
 #define LDO_MODE_CTL1           0x45    /* [2:0] 7 normal, 4 low power */
 #define LDO_ENABLE              0x46    /* [7] */
 
+static void
+supply_slots(const struct hakios_camera_supply *all[5])
+{
+	all[0] = &hw->vana;
+	all[1] = &hw->vdig;
+	all[2] = &hw->vio;
+	all[3] = &hw->vaf;
+	all[4] = &hw->vcust1;
+}
+
 /* LDO n is one of the sensor's supplies, at that set point. */
 static bool
 sensor_ldo(unsigned n, unsigned mv)
 {
-	const struct hakios_camera_supply *all[3] = { &hw->vana, &hw->vdig, &hw->vio };
+	const struct hakios_camera_supply *all[5];
 
-	for (int i = 0; i < 3; i++) {
+	supply_slots(all);
+	for (int i = 0; i < 5; i++) {
 		if (all[i]->kind == HAKIOS_SUPPLY_LDO && all[i]->ldo == n && (mv == 0 || all[i]->mv == mv)) {
 			return true;
 		}
@@ -762,6 +795,9 @@ static void
 show_clocks(void)
 {
 	say("camera: GCC: camera AHB %#x, camera XO %#x\n", rd(gcc + GCC_CAMERA_AHB_CBCR), rd(gcc + GCC_CAMERA_XO_CBCR));
+	if (CAMERA.gdsc_clk_branch != 0) {
+		say("camera: camcc: gdsc_clk (%#x) = %#x\n", CAMERA.gdsc_clk_branch, rd(camcc + CAMERA.gdsc_clk_branch));
+	}
 	say("camera: camcc: titan top GDSC %#x; the sensor's MCLK RCG cmd %#x cfg %#x m %#x n %#x d %#x, branch %#x\n", rd(camcc + TITAN_TOP_GDSCR),
 	    rd(camcc + MCLK_CMD_RCGR), rd(camcc + MCLK_CFG_RCGR), rd(camcc + MCLK_M), rd(camcc + MCLK_N), rd(camcc + MCLK_D),
 	    rd(camcc + MCLK_CBCR));
@@ -771,7 +807,8 @@ show_clocks(void)
 static bool
 camcc_put(uint32_t offset, uint32_t value, uint32_t check_mask)
 {
-	if (offset != TITAN_TOP_GDSCR && offset != MCLK_CFG_RCGR && offset != MCLK_CMD_RCGR && offset != MCLK_CBCR && offset != MCLK_M &&
+	if (offset != TITAN_TOP_GDSCR && (CAMERA.gdsc_clk_branch == 0 || offset != CAMERA.gdsc_clk_branch) &&
+	    offset != MCLK_CFG_RCGR && offset != MCLK_CMD_RCGR && offset != MCLK_CBCR && offset != MCLK_M &&
 	    offset != MCLK_N && offset != MCLK_D && !(offset >= PLL2_BASE && offset <= PLL2_BASE + PLL2_STATUS)) {
 		give_up("a camcc register that is not to be written");
 		return false;
@@ -819,8 +856,16 @@ sensor_cc(void)
 static bool
 gdsc_on(void)
 {
-	uint32_t found = rd(camcc + TITAN_TOP_GDSCR);
+	uint32_t found;
 	bool on;
+
+	if (CAMERA.gdsc_clk_branch != 0 && (rd(camcc + CAMERA.gdsc_clk_branch) & 1u) == 0) {
+		if (!camcc_put(CAMERA.gdsc_clk_branch, rd(camcc + CAMERA.gdsc_clk_branch) | 1u, 1u)) {
+			return false;
+		}
+		say("camera: cam_cc_gdsc_clk (%#x) enabled\n", CAMERA.gdsc_clk_branch);
+	}
+	found = rd(camcc + TITAN_TOP_GDSCR);
 
 	if (!(found & GDSC_COLLAPSE) && (found & GDSC_ON)) {
 		say("camera: the titan top power domain was on already\n");
@@ -1019,7 +1064,7 @@ ctab_load(void)
 
 	ctab = (const struct ctab_head *)hakios_wifi_file(hw->tab, &ctab_size);
 	if (ctab == NULL || ctab_size < sizeof(*ctab) || memcmp(ctab->magic, "RWCTAB02", 8) != 0 || ctab->modes == 0 ||
-	    ctab->modes > 16) {
+	    ctab->modes > 32) {
 		say("camera: no %s (RWCTAB02) in fw/ of the small image (made from fw-camera/ when it is built)\n", hw->tab);
 		ctab = NULL;
 		return false;
@@ -1083,34 +1128,135 @@ sensor_address(void)
 }
 
 static bool chip_enable_switched, powered, reset_driven;
+static uint32_t pmic_reset_tlmm_cfg, pmic_reset_tlmm_io;
+static bool pmic_reset_tlmm_changed;
 
 /*
- * The pins of the GPIO-switched supplies as they were found, and whether each was switched: one each of the
- * sensor's VANA, VDIG and VIO (supply_gpio()). A sensor may have more than one so switched (tools/boards.py takes
- * any of the three as a pin, each its own): with one record for all, the second switched on wrote over what was
- * found of the first, the first was put back as the second had been found, and the second was left on.
+ * Five supply slots (vana, vdig, vio, vaf, vcust1): tracks original TLMM GPIO state,
+ * SPMI PMIC GPIO state, and RPMh VRM resource base so power_down() restores everything safely.
  */
-static uint32_t found_supply_cfg[3], found_supply_io[3];
-static bool supply_gpio_switched[3];
+static uint32_t found_supply_cfg[5], found_supply_io[5];
+static bool supply_gpio_switched[5];
+static bool supply_pgpio_switched[5];
+static uint16_t supply_pgpio_channel[5];
+static vm_offset_t supply_pgpio_write[5];
+static uint8_t supply_pgpio_found_regs[5][5];
+static uint32_t supply_rpmh_base[5];
+static const char *supply_rpmh_name[5];
 
 static unsigned
-supply_gpio(const struct hakios_camera_supply *s)
+supply_slot_index(const struct hakios_camera_supply *s)
 {
-	return s == &hw->vana ? 0 : s == &hw->vdig ? 1 : 2;
+	if (s == &hw->vana) {
+		return 0;
+	}
+	if (s == &hw->vdig) {
+		return 1;
+	}
+	if (s == &hw->vio) {
+		return 2;
+	}
+	if (s == &hw->vaf) {
+		return 3;
+	}
+	return 4;
 }
 
-/* A GPIO-switched supply (the wide sensor's VANA, the ultra-wide's VDIG): the pin a high output (GPIO, no pull, 2 mA: cam_sensor_active_*). */
+static bool
+spmi_find_ppid(uint16_t ppid, uint16_t *channel_out, vm_offset_t *write_out, bool *writable_out)
+{
+	bool found = false, writable = false;
+	uint16_t channel = 0;
+
+	for (uint32_t n = 0; n < arb.channels; n++) {
+		uint32_t map = hakios_spmi_channel_map(&arb, n), owner;
+
+		if (map == 0 || SPMI_ID_OF(map) != ppid) {
+			continue;
+		}
+		owner = hakios_spmi_channel_owner(&arb, n);
+		if (!found || owner == arb.system) {
+			found = true;
+			channel = (uint16_t)n;
+			writable = owner == arb.system;
+		}
+	}
+	if (!found) {
+		return false;
+	}
+	*channel_out = channel;
+	*writable_out = writable;
+	*write_out = writable ? hakios_spmi_map_write(&arb, channel) : 0;
+	return true;
+}
+
+static const char *
+spmi_read_ch(uint16_t channel, uint8_t reg, uint8_t *value)
+{
+	const char *problem = "no channel";
+
+	for (int tries = 0; tries < 3; tries++) {
+		lock();
+		problem = hakios_spmi_read(hakios_spmi_observer(&arb, channel), reg, value, 1);
+		unlock();
+		if (problem == NULL || strcmp(problem, SPMI_SAYS_DROPPED) != 0) {
+			break;
+		}
+	}
+	return problem;
+}
+
+static bool
+spmi_put_ch(uint16_t channel, uint16_t expected_ppid, vm_offset_t write_base, uint8_t reg, uint8_t value, bool force)
+{
+	const char *problem = NULL;
+	uint8_t back = 0xff;
+
+	if ((broken && !force) || write_base == 0 || (reg != PGPIO_MODE_CTL && reg != PGPIO_DIG_VIN_CTL &&
+	    reg != PGPIO_DIG_PULL_CTL && reg != PGPIO_OUT_SOURCE_CTL && reg != PGPIO_EN_CTL)) {
+		give_up("a write to a supply PMIC GPIO that may not be made");
+		return false;
+	}
+	if (SPMI_ID_OF(hakios_spmi_channel_map(&arb, channel)) != expected_ppid) {
+		give_up("the arbiter's channel is no longer the supply PMIC GPIO");
+		return false;
+	}
+	for (int tries = 0; tries < 3; tries++) {
+		lock();
+		problem = hakios_spmi_write(write_base, reg, value);
+		unlock();
+		if (problem == NULL || strcmp(problem, SPMI_SAYS_DROPPED) != 0) {
+			break;
+		}
+	}
+	if (problem != NULL || (problem = spmi_read_ch(channel, reg, &back)) != NULL || back != value) {
+		say("camera: PMIC GPIO %#x reg %#x <- %#x: %s (reads %#x)\n", expected_ppid, reg, value,
+		    problem ? problem : "does not read back", back);
+		give_up("a write to a supply PMIC GPIO that failed");
+		return false;
+	}
+	return true;
+}
+
+static uint32_t rpmh_resource(const char *name, uint16_t *levels, unsigned max, unsigned *count);
+enum rpmh_sent {
+	RPMH_NOT_SENT,
+	RPMH_NO_ANSWER,
+	RPMH_DONE,
+};
+static enum rpmh_sent rpmh_write(unsigned n, const uint32_t *addresses, const uint32_t *values);
+
 static bool
 supply_on(const struct hakios_camera_supply *s)
 {
+	unsigned which = supply_slot_index(s);
+
 	if (s->kind == HAKIOS_SUPPLY_LDO) {
 		return ldo_on(s->ldo, s->mv);
 	}
 	if (s->kind == HAKIOS_SUPPLY_GPIO) {
-		unsigned which = supply_gpio(s);
-
 		if (s->gpio >= TLMM_SIZE / 0x1000) {
-			give_up("a supply's pin past the pins there are");     /* (tools/boards.py says 0 to 255; the table is not trusted past it) */
+			give_up("a supply's pin past the pins there are");
 			return false;
 		}
 		found_supply_cfg[which] = rd(GPIO_CFG(s->gpio));
@@ -1126,6 +1272,74 @@ supply_on(const struct hakios_camera_supply *s)
 		say("camera: gpio%u high: the fixed %u.%u V regulator on\n", s->gpio, s->mv / 1000, s->mv % 1000 / 100);
 		return true;
 	}
+	if (s->kind == HAKIOS_SUPPLY_PMIC_GPIO) {
+		uint16_t ch = 0;
+		vm_offset_t wbase = 0;
+		bool writable = false;
+		uint8_t regs[5];
+
+		if (!spmi_find_ppid(s->gpio, &ch, &wbase, &writable) || !writable) {
+			say("camera: supply PMIC GPIO %#x not found or not writable\n", s->gpio);
+			give_up("a supply PMIC GPIO that cannot be written");
+			return false;
+		}
+		for (int i = 0; i < 5; i++) {
+			if (spmi_read_ch(ch, pgpio_which[i], &regs[i]) != NULL) {
+				give_up("a supply PMIC GPIO that cannot be read");
+				return false;
+			}
+		}
+		memcpy(supply_pgpio_found_regs[which], regs, sizeof(regs));
+		supply_pgpio_channel[which] = ch;
+		supply_pgpio_write[which] = wbase;
+		if (!pgpio_active(regs)) {
+			uint8_t want[5] = { (uint8_t)(regs[0] & ~7), (uint8_t)((regs[1] & ~7) | 5),
+				            (uint8_t)((regs[2] & ~3) | 1), 0x80, (uint8_t)(regs[4] | 0x80) };
+
+			supply_pgpio_switched[which] = true;
+			for (int i = 0; i < 5; i++) {
+				if (want[i] != regs[i] && !spmi_put_ch(ch, s->gpio, wbase, pgpio_which[i], want[i], false)) {
+					return false;
+				}
+			}
+		}
+		spin_us(s->ramp_us);
+		say("camera: PMIC GPIO %#x high: %u.%u V regulator on\n", s->gpio, s->mv / 1000, s->mv % 1000 / 100);
+		return true;
+	}
+	if (s->kind == HAKIOS_SUPPLY_RPMH) {
+		uint16_t levels[1];
+		unsigned count;
+		uint32_t base, addresses[3], values[3];
+		enum rpmh_sent sent;
+
+		if (rsc == 0) {
+			rsc = ml_io_map(RSC_PHYS, 0x10000);
+		}
+		base = rpmh_resource(s->rpmh_name, levels, 1, &count);
+		if (base == 0 || ((base >> 16) & 0xf) != 4) {
+			say("camera: RPMh supply %s: no VRM resource (base %#x)\n", s->rpmh_name, base);
+			give_up("an RPMh supply not found");
+			return false;
+		}
+		addresses[0] = base + 0x0;
+		values[0] = s->mv;
+		addresses[1] = base + 0x8;
+		values[1] = 7;
+		addresses[2] = base + 0x4;
+		values[2] = 1;
+		sent = rpmh_write(3, addresses, values);
+		if (sent != RPMH_NOT_SENT) {
+			supply_rpmh_base[which] = base;
+			supply_rpmh_name[which] = s->rpmh_name;
+		}
+		say("camera: RPMh %s %s (%#x) %u mV\n", sent == RPMH_DONE ? "took" : "DID NOT TAKE", s->rpmh_name, base, s->mv);
+		if (sent != RPMH_DONE) {
+			give_up("an RPMh supply that failed");
+			return false;
+		}
+		return true;
+	}
 	give_up("a supply this sensor does not have");
 	return false;
 }
@@ -1133,17 +1347,43 @@ supply_on(const struct hakios_camera_supply *s)
 static void
 supply_off(const struct hakios_camera_supply *s)
 {
+	unsigned which = supply_slot_index(s);
+
 	if (s->kind == HAKIOS_SUPPLY_LDO) {
 		ldo_off(s->ldo);
-	} else if (s->kind == HAKIOS_SUPPLY_GPIO && supply_gpio_switched[supply_gpio(s)]) {
-		unsigned which = supply_gpio(s);
-
+	} else if (s->kind == HAKIOS_SUPPLY_GPIO && supply_gpio_switched[which]) {
 		wr(GPIO_IO(s->gpio), 0);
 		spin_us(10);
 		wr(GPIO_IO(s->gpio), found_supply_io[which] & 2);
 		wr(GPIO_CFG(s->gpio), found_supply_cfg[which]);
 		supply_gpio_switched[which] = false;
 		say("camera: gpio%u back as it was found: the fixed regulator off\n", s->gpio);
+	} else if (s->kind == HAKIOS_SUPPLY_PMIC_GPIO && supply_pgpio_switched[which]) {
+		uint8_t now[5] = { 0 };
+		bool all = true;
+
+		for (int i = 0; i < 5; i++) {
+			all &= spmi_read_ch(supply_pgpio_channel[which], pgpio_which[i], &now[i]) == NULL;
+		}
+		for (int i = 4; all && i >= 0; i--) {
+			if (now[i] != supply_pgpio_found_regs[which][i]) {
+				all &= spmi_put_ch(supply_pgpio_channel[which], s->gpio, supply_pgpio_write[which],
+				    pgpio_which[i], supply_pgpio_found_regs[which][i], true);
+			}
+		}
+		supply_pgpio_switched[which] = false;
+		say("camera: PMIC GPIO %#x %s\n", s->gpio, all ? "back as it was found" : "COULD NOT BE PUT BACK");
+	} else if (s->kind == HAKIOS_SUPPLY_RPMH && supply_rpmh_base[which] != 0) {
+		uint32_t base = supply_rpmh_base[which];
+		uint32_t addresses[3] = { base + 0x4, base + 0x8, base + 0x0 };
+		uint32_t values[3] = { 0, 0, 0 };
+		enum rpmh_sent sent = rpmh_write(3, addresses, values);
+
+		if (sent == RPMH_DONE) {
+			supply_rpmh_base[which] = 0;
+		}
+		say("camera: RPMh %s %s (%#x) off\n", sent == RPMH_DONE ? "took" : "DID NOT TAKE",
+		    supply_rpmh_name[which] ? supply_rpmh_name[which] : "supply", base);
 	}
 }
 
@@ -1161,7 +1401,8 @@ sensor_delay(uint32_t us)
 static bool
 power_step(const struct ctab_entry *e, bool up)
 {
-	const struct hakios_camera_supply *s = e->address == 1 ? &hw->vana : e->address == 2 ? &hw->vdig : e->address == 3 ? &hw->vio : NULL;
+	const struct hakios_camera_supply *s = e->address == 1 ? &hw->vana : e->address == 2 ? &hw->vdig :
+	    e->address == 3 ? &hw->vio : e->address == 4 ? &hw->vaf : e->address == 6 ? &hw->vcust1 : NULL;
 
 	switch (e->address) {
 	case 8:
@@ -1181,8 +1422,12 @@ power_step(const struct ctab_entry *e, bool up)
 			mclk_off();
 		}
 		break;
-	case 1: case 2: case 3:
+	case 1: case 2: case 3: case 4: case 6:
 		if (s->kind == HAKIOS_SUPPLY_NONE) {
+			if (!up) {
+				break;
+			}
+			say("camera: power step kind %u requested, but board.dts omits it\n", e->address);
 			give_up("a supply the device tree does not give this sensor");
 			return false;
 		}
@@ -1208,10 +1453,13 @@ static void
 power_down(void)
 {
 	bool was = powered || mclk_switched || gdsc_switched || reset_driven || chip_enable_switched || pgpio_changed ||
-	    supply_gpio_switched[0] || supply_gpio_switched[1] || supply_gpio_switched[2];
+	    pmic_reset_tlmm_changed;
 	uint32_t count = 0;
 	const struct ctab_entry *e = ctab != NULL ? ctab_block(ctab_power, 2, "pwrdn", &count) : NULL;
 
+	for (unsigned i = 0; i < 5; i++) {
+		was |= supply_gpio_switched[i] || supply_pgpio_switched[i] || supply_rpmh_base[i] != 0;
+	}
 	for (unsigned n = 1; n <= PM8008_LDOS; n++) {
 		was |= ldo_switched[n];
 	}
@@ -1227,6 +1475,8 @@ power_down(void)
 	if (reset_driven) {
 		reset_pin(false);
 	}
+	supply_off(&hw->vaf);
+	supply_off(&hw->vcust1);
 	supply_off(&hw->vio);
 	supply_off(&hw->vana);
 	supply_off(&hw->vdig);
@@ -1249,6 +1499,12 @@ power_down(void)
 			say("camera: the PM8008i's chip enable COULD NOT BE PUT BACK\n");
 		}
 		chip_enable_switched = false;
+	}
+	if (leaving && pmic_reset_tlmm_changed) {
+		wr(GPIO_IO(PGPIO_ID), pmic_reset_tlmm_io & 2);
+		wr(GPIO_CFG(PGPIO_ID), pmic_reset_tlmm_cfg);
+		pmic_reset_tlmm_changed = false;
+		say("camera: the PM8008i's reset TLMM gpio%u back as it was found\n", PGPIO_ID);
 	}
 	if (leaving && pgpio_changed) {
 		uint8_t now[5] = { 0 };
@@ -1281,27 +1537,49 @@ pm8008_up(void)
 {
 	uint8_t regs[5], revid[4] = { 0 }, enable = 0;
 
-	if (!pgpio_read_all(regs)) {
-		give_up("the PM8008i's reset GPIO cannot be read");
-		return false;
-	}
-	if (!pgpio_changed) {           /* (as Android left it, which is what the run's end puts back) */
-		memcpy(pgpio_found_regs, regs, sizeof(regs));
-	}
-	if (!pgpio_active(regs)) {
-		uint8_t want[5] = { (uint8_t)(regs[0] & ~7), (uint8_t)((regs[1] & ~7) | 5), (uint8_t)((regs[2] & ~3) | 1), 0x80,
-			            (uint8_t)(regs[4] | 0x80) };
+	if (pmic_reset_is_tlmm()) {
+		uint32_t cfg = rd(GPIO_CFG(PGPIO_ID)), io = rd(GPIO_IO(PGPIO_ID));
 
-		say("camera: the PM8008i is held in reset (GPIO 3 vin, pull, mode, source, enable: %02x %02x %02x %02x %02x): let out as "
-		    "Android lets it out\n", regs[0], regs[1], regs[2], regs[3], regs[4]);
-		pgpio_changed = true;
-		for (int i = 0; i < 5; i++) {
-			/* (only what differs, in the order Android's pinctrl driver writes them: the enable last) */
-			if (want[i] != regs[i] && !pgpio_put(pgpio_which[i], want[i], false)) {
+		if (!pmic_reset_tlmm_changed) {
+			pmic_reset_tlmm_cfg = cfg;
+			pmic_reset_tlmm_io = io;
+		}
+		if (!(cfg & CFG_OUTPUT) || !(io & 2)) {
+			say("camera: the PM8008i is held in reset (TLMM gpio%u cfg %#x io %#x): driving high\n",
+			    PGPIO_ID, cfg, io);
+			pmic_reset_tlmm_changed = true;
+			wr(GPIO_IO(PGPIO_ID), 2);
+			wr(GPIO_CFG(PGPIO_ID), CFG_OUTPUT | CFG_DRIVE_MA(2));
+			if ((rd(GPIO_CFG(PGPIO_ID)) & 0x3ff) != (CFG_OUTPUT | CFG_DRIVE_MA(2)) ||
+			    !(rd(GPIO_IO(PGPIO_ID)) & 2)) {
+				give_up("PM8008i reset TLMM gpio did not read back");
 				return false;
 			}
+			wait_ms(5);
 		}
-		wait_ms(5);
+	} else {
+		if (!pgpio_read_all(regs)) {
+			give_up("the PM8008i's reset GPIO cannot be read");
+			return false;
+		}
+		if (!pgpio_changed) {           /* (as Android left it, which is what the run's end puts back) */
+			memcpy(pgpio_found_regs, regs, sizeof(regs));
+		}
+		if (!pgpio_active(regs)) {
+			uint8_t want[5] = { (uint8_t)(regs[0] & ~7), (uint8_t)((regs[1] & ~7) | 5), (uint8_t)((regs[2] & ~3) | 1), 0x80,
+				            (uint8_t)(regs[4] | 0x80) };
+
+			say("camera: the PM8008i is held in reset (GPIO 3 vin, pull, mode, source, enable: %02x %02x %02x %02x %02x): let out as "
+			    "Android lets it out\n", regs[0], regs[1], regs[2], regs[3], regs[4]);
+			pgpio_changed = true;
+			for (int i = 0; i < 5; i++) {
+				/* (only what differs, in the order Android's pinctrl driver writes them: the enable last) */
+				if (want[i] != regs[i] && !pgpio_put(pgpio_which[i], want[i], false)) {
+					return false;
+				}
+			}
+			wait_ms(5);
+		}
 	}
 	if (!pm8008_get(PM8008_CHIP, REVID_BASE, revid, 4)) {
 		give_up("the PM8008i does not answer");
@@ -1560,7 +1838,7 @@ show_plls(void)
 static void
 look_around(void)
 {
-	uint32_t cx = 0, mx = 0;
+	uint32_t cx = 0, mx = 0, mmcx = 0;
 
 	if (rsc == 0) {
 		rsc = ml_io_map(RSC_PHYS, 0x10000);
@@ -1568,6 +1846,9 @@ look_around(void)
 	}
 	show_rail("cx.lvl", &cx);
 	show_rail("mx.lvl", &mx);
+	if (camera_is_sm8350()) {
+		show_rail("mmcx.lvl", &mmcx);
+	}
 	show_smmu();
 	show_plls();
 }
@@ -1609,6 +1890,11 @@ look_around(void)
 #define CX_LEVEL                128                     /* SVS */
 #define MX_LEVEL                192                     /* SVS_L1 */
 
+/*
+ * What became of a request to RPMh (rpmh_write()). One that was triggered but not answered may well be in force
+ * all the same (as board/ddr.c takes it): what sent it marks it voted, and gives it back as it gives back one
+ * that was answered.
+ */
 static bool rails_voted;
 
 /* The position of the first level at or above `level' in RPMh's list for that rail; -1: not there. */
@@ -1626,17 +1912,6 @@ rail_position(const char *name, uint32_t level, uint32_t *address)
 	}
 	return -1;
 }
-
-/*
- * What became of a request to RPMh (rpmh_write()). One that was triggered but not answered may well be in force
- * all the same (as board/ddr.c takes it): what sent it marks it voted, and gives it back as it gives back one
- * that was answered.
- */
-enum rpmh_sent {
-	RPMH_NOT_SENT,          /* the TCS was busy: nothing was sent */
-	RPMH_NO_ANSWER,         /* triggered, but RPMh did not say done within 100 ms */
-	RPMH_DONE,              /* RPMh has said done */
-};
 
 /* Up to three writes to RPMh's resources through the camera's TCS, waited for. */
 static enum rpmh_sent
@@ -4245,9 +4520,10 @@ serve_darwin(void)
 static void
 show_ldos(void)
 {
-	const struct hakios_camera_supply *all[3] = { &hw->vana, &hw->vdig, &hw->vio };
+	const struct hakios_camera_supply *all[5];
 
-	for (int i = 0; i < 3; i++) {
+	supply_slots(all);
+	for (int i = 0; i < 5; i++) {
 		if (all[i]->kind == HAKIOS_SUPPLY_LDO) {
 			show_ldo(all[i]->ldo);
 		}
@@ -4257,8 +4533,11 @@ show_ldos(void)
 static void
 look(void)
 {
+	static const char *const slot_names[5] = { "VANA", "VDIG", "VIO", "VAF", "VCUST1" };
+	const struct hakios_camera_supply *all[5];
 	uint8_t regs[5], type = 0, subtype = 0, sts = 0, revid[4] = { 0 }, enable = 0;
 
+	supply_slots(all);
 	show_clocks();
 	show_pin(pmic_bus.pins.sda, "the PM8008i's I2C data");
 	show_pin(pmic_bus.pins.scl, "the PM8008i's I2C clock");
@@ -4266,17 +4545,23 @@ look(void)
 	show_pin(hw->sda, "the sensor's CCI data");
 	show_pin(hw->scl, "the sensor's CCI clock");
 	show_pin(hw->reset, "the sensor's reset");
-	if (hw->vana.kind == HAKIOS_SUPPLY_GPIO) {
-		show_pin(hw->vana.gpio, "the sensor's VANA switch");
+	for (int i = 0; i < 5; i++) {
+		if (all[i]->kind == HAKIOS_SUPPLY_GPIO) {
+			show_pin(all[i]->gpio, slot_names[i]);
+		}
 	}
-	if (!pgpio_found || pgpio_read(PGPIO_TYPE, &type) != NULL || pgpio_read(PGPIO_SUBTYPE, &subtype) != NULL ||
-	    pgpio_read(PGPIO_RT_STS, &sts) != NULL || !pgpio_read_all(regs)) {
-		say("camera: the PM8008i's reset GPIO cannot be read\n");
-		return;
+	if (pmic_reset_is_tlmm()) {
+		show_pin(PGPIO_ID, "the PM8008i's reset GPIO");
+	} else {
+		if (!pgpio_found || pgpio_read(PGPIO_TYPE, &type) != NULL || pgpio_read(PGPIO_SUBTYPE, &subtype) != NULL ||
+		    pgpio_read(PGPIO_RT_STS, &sts) != NULL || !pgpio_read_all(regs)) {
+			say("camera: the PM8008i's reset GPIO cannot be read\n");
+			return;
+		}
+		say("camera: the PM8008i's reset GPIO: type 0x%02x subtype 0x%02x, at %u; vin 0x%02x pull 0x%02x mode 0x%02x "
+		    "source 0x%02x enable 0x%02x: %s\n", type, subtype, sts & 1, regs[0], regs[1], regs[2], regs[3], regs[4],
+		    pgpio_active(regs) ? "as Android's pm8008i_active (out of reset)" : "not as Android's pm8008i_active");
 	}
-	say("camera: the PM8008i's reset GPIO: type 0x%02x subtype 0x%02x, at %u; vin 0x%02x pull 0x%02x mode 0x%02x "
-	    "source 0x%02x enable 0x%02x: %s\n", type, subtype, sts & 1, regs[0], regs[1], regs[2], regs[3], regs[4],
-	    pgpio_active(regs) ? "as Android's pm8008i_active (out of reset)" : "not as Android's pm8008i_active");
 	if (!pm8008_get(PM8008_CHIP, REVID_BASE, revid, 4)) {
 		say("camera: the PM8008i does not answer (in reset, or its bus is not at rest)\n");
 		return;
@@ -4329,7 +4614,10 @@ camera_thread(__unused void *parameter, __unused wait_result_t result)
 	find_pins();
 	look();
 	look_around();
-	if (level == 3) {
+	if (camera_is_sm8350() && level >= 3) {
+		say("camera: SM8350 Titan 580 cam=%u is not enabled yet (Phase 2B pending)\n", level);
+		power_down();
+	} else if (level == 3) {
 		capture_tpg();
 		power_down();
 	} else if (level == 5) {
@@ -4359,9 +4647,9 @@ hakios_camera_init(void)
 	if (!PE_parse_boot_argn("cam", &level, sizeof(level)) || level == 0) {
 		return;
 	}
-	if (!hakios_board_has(HAKIOS_HAS_CAMERA_SM7325)) {
-		/* the camera blocks are an SM7325's, the sensors' supplies a PM8008's: not on a board that does not say so */
-		say("camera: disabled: this board's board.dts lists no \"camera-sm7325\"\n");
+	if (!hakios_board_has(HAKIOS_HAS_CAMERA_SM7325) && !hakios_board_has(HAKIOS_HAS_CAMERA_SM8350)) {
+		/* the camera blocks are an SM7325's or SM8350's, the sensors' supplies a PM8008's */
+		say("camera: disabled: this board's board.dts lists no \"camera-sm7325\" or \"camera-sm8350\"\n");
 		level = 0;
 		return;
 	}

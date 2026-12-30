@@ -10,7 +10,8 @@
 
 	features = "buttons-pmic", "touch-synaptics-tcm", "gpu-a660",
 	           "cpufreq-epss", "ddr-rpmh", "display-scan",
-	           "adsp", "slpi", "mic-wcd938x", "torch-pm8350c", "haptic-aw8697", "speaker-tfa9874", "bluetooth-wcn-uart", "modem-sm8350";
+	           "adsp", "slpi", "mic-wcd938x", "torch-pm8350c", "haptic-aw8697", "speaker-tfa9874", "bluetooth-wcn-uart", "modem-sm8350",
+	           "camera-sm8350";
 
 	// Panel: qcom,mdss_dsi_samsung_amb670yf01_dsc_cmd (1440x3216 DSC command mode).
 	// DCS 0x51 is 2-byte MSB-first (e.g. `51 07 ff` = normal max 2047) per live FDT.
@@ -165,6 +166,75 @@
 		early-pool-mb = <80>;
 		board-data = "bdwlan.bin";
 		regdb = "regdb.bin";
+	};
+
+	camera {
+		pmic-pins = <0 1>;
+		pmic-reset = <33>;
+		test-sensor = "front";
+		darwin-sensor = "wide";
+		darwin-front = "front";
+
+		sensor@0 {
+			name = "wide";
+			chip = "IMX789";
+			cci = <0 0>;
+			pins = <107 108>;
+			reset = <16>;
+			mclk = <0>;
+			mclk-pin = <100>;
+			csiphy = <1>;
+			vana = "gpio196 2800mV 500us";
+			vdig = "gpio34 1100mV 500us";
+			vio = "ldo5 1800mV";
+			vaf = "rpmh:ldoc9 2800mV";
+			vcust1 = "gpio105 2800mV 500us";
+		};
+
+		sensor@1 {
+			name = "ultra-wide";
+			chip = "IMX766";
+			cci = <0 1>;
+			pins = <109 110>;
+			reset = <106>;
+			mclk = <1>;
+			mclk-pin = <101>;
+			csiphy = <2>;
+			vana = "gpio195 2800mV 500us";
+			vdig = "pgpio0x28a 1100mV 500us";
+			vio = "ldo5 1800mV";
+			vaf = "gpio125 2800mV 500us";
+			vcust1 = "ldo7 2800mV";
+		};
+
+		sensor@2 {
+			name = "tele";
+			chip = "OV08A10";
+			cci = <1 0>;
+			pins = <111 112>;
+			reset = <17>;
+			mclk = <2>;
+			mclk-pin = <102>;
+			csiphy = <0>;
+			vana = "gpio93 2800mV 500us";
+			vdig = "ldo1 1200mV";
+			vio = "ldo5 1800mV";
+			vaf = "ldo4 2800mV";
+		};
+
+		sensor@3 {
+			name = "front";
+			chip = "IMX471";
+			cci = <1 1>;
+			pins = <113 114>;
+			reset = <115>;
+			mclk = <3>;
+			mclk-pin = <103>;
+			csiphy = <5>;
+			vana = "gpio97 2800mV 500us";
+			vdig = "ldo2 1056mV";
+			vio = "ldo5 1800mV";
+		};
 	};
 
 	boot {

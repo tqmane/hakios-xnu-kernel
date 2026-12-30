@@ -40,6 +40,44 @@
 	smmu {
 		apps = <0x15000000>;             // apps-smmu@15000000
 		audio-stream = <0x1801 0x0>;     // qcom,msm-audio-ion iommus
+		camera-stream = <0x800 0x440>;   // msm_cam_smmu_ife iommus
+	};
+
+	camera {
+		camcc = <0x0ad00000>;
+		ife = <0x0acd9000>;
+		csid = <0x0acd9200>;
+		csiphy = <0x0ac6a000>;
+		top-gdsc = <0xc120>;
+		gdsc-clk-branch = <0xc148>;
+		pll0 = <0x0000>;
+		pll2 = <0x2000>;
+		pll0-config = <0x3e 0x44 0x8000 0x20485699 0x00002261 0x2a9a699c 0x00003100 0x00000805 0x00000000>;
+		pll2-config = <0x32 0x08200800 0x05028011 0x08000000 0x00000000>;
+		pll0-even-source = <2>;
+		pll0-odd-source = <3>;
+		pll2-source = <5>;
+		mclk-rcg = <0xe000 0xe01c 0xe038 0xe054 0xe070>;
+		mclk-branch = <0xe018 0xe034 0xe050 0xe06c 0xe088>;
+		csiphy-branch = <0xe0c4 0xe0e4 0xe104 0xe128 0xe148 0xe168>;
+		csiphy-timer-rcg = <0xe0a8 0xe0c8 0xe0e8 0xe10c 0xe12c 0xe14c>;
+		csiphy-timer-branch = <0xe0c0 0xe0e0 0xe100 0xe124 0xe144 0xe164>;
+		slow-ahb-rcg = <0x7058>;
+		camnoc-axi-rcg = <0xc0d4>;
+		cphy-rx-rcg = <0xa068>;
+		ife-csid-rcg = <0xc01c>;
+		ife-rcg = <0xc000>;
+		cpas-ahb-branch = <0xc0d0>;
+		camnoc-axi-branch = <0xc0f0>;
+		ife-csid-branch = <0xc034>;
+		ife-cphy-rx-branch = <0xc03c>;
+		ife-branch = <0xc018>;
+		ife-ahb-branch = <0xc040>;
+		ife-axi-branch = <0xc044>;
+		gcc-ahb-branch = <0x26004>;
+		gcc-xo-branch = <0x26018>;
+		gcc-hf-axi-branch = <0x26010>;
+		gcc-sf-axi-branch = <0x26014>;
 	};
 
 	ipc {

@@ -74,6 +74,7 @@ CAMERA_CLOCKS = 8       # HAKIOS_CAMERA_CLOCKS (the same)
 CAMCC_OFFSETS = ('top_gdsc', 'pll0', 'pll2', 'slow_ahb_rcg', 'camnoc_axi_rcg', 'cphy_rx_rcg', 'ife_csid_rcg', 'ife_rcg',
                  'cpas_ahb_branch', 'camnoc_axi_branch', 'ife_csid_branch', 'ife_cphy_rx_branch', 'ife_branch',
                  'gcc_ahb_branch', 'gcc_xo_branch', 'gcc_hf_axi_branch', 'gcc_sf_axi_branch')
+CAMCC_OPT_OFFSETS = ('gdsc_clk_branch', 'ife_ahb_branch', 'ife_axi_branch')
 CAMCC_LISTS = ('mclk_rcg', 'mclk_branch', 'csiphy_branch', 'csiphy_timer_rcg', 'csiphy_timer_branch')
 # ... and how its PLLs are configured (cam_cc_pllN_config: how many values each), and which RCG source each output is
 CAMCC_PLLS = {'pll0_config': 9, 'pll2_config': 5}
@@ -106,6 +107,7 @@ SOC_SCHEMA = {
              'camera_stream': ([int], False)},
     'camera': {'camcc': (int, True), 'ife': (int, True), 'csid': (int, True), 'csiphy': (int, True),
                **{key: (int, True) for key in CAMCC_OFFSETS + CAMCC_SOURCES},
+               **{key: (int, False) for key in CAMCC_OPT_OFFSETS},
                **{key: ([int], True) for key in CAMCC_LISTS + tuple(CAMCC_PLLS)}},
     'lpass': {'tx_macro': (int, True), 'va_macro': (int, True), 'tx_swr': (int, True), 'tx_swr_hctl': (int, True),
               'lpi': (int, True), 'lpi_slew': (int, True), 'swr_tx_pins': ([int], True), 'swr_tx_slew': ([int], True)},
@@ -117,16 +119,16 @@ SOC_SCHEMA = {
     'cpufreq': {'block': (CPUFREQ_BLOCKS, False), 'epss': (int, True), 'epss_domain_size': (int, True),
                 'domains': ([int], False), 'domain_cores': ([int], True)},
 }
-# a camera sensor's supply: a regulator of the sensors' PMIC at a set point (a PM8008's LDO1 to LDO7: it has no more), or one
-# that a pin of the SoC switches
-SUPPLY = re.compile(r'ldo([1-7]) (\d{3,4})mV|gpio(\d{1,3}) (\d{3,4})mV (\d{1,4})us')
+# a camera sensor's supply: a PM8008 LDO, a TLMM GPIO, a PMIC GPIO (SPMI PPID), or an RPMh VRM regulator
+SUPPLY = re.compile(r'ldo([1-7]) (\d{3,4})mV|gpio(\d{1,3}) (\d{3,4})mV (\d{1,4})us|pgpio0x([0-9a-fA-F]{3}) (\d{3,4})mV (\d{1,4})us|rpmh:([a-z0-9]{1,7}) (\d{3,4})mV')
 # the supply a lens motor may need switched on: an RPMh regulator by its name in the command database, at a voltage
 FOCUS_SUPPLY = re.compile(r'([a-z]{3,4}[a-z]?[0-9]{1,2}) (\d{3,4})mV')
 # the sensor chips the camera driver knows (board/camera.c, chips[]: their registers, colour order and gains)
-CAMERA_CHIPS = ('OV02B10', 'S5KHM2SD', 'OV16A1Q', 'S5K4H7')
+CAMERA_CHIPS = ('OV02B10', 'S5KHM2SD', 'OV16A1Q', 'S5K4H7', 'IMX789', 'IMX766', 'OV08A10', 'IMX471')
 CAMERA_SENSOR = {'name': (str, True), 'chip': (CAMERA_CHIPS, True), 'cci': ([int], True), 'pins': ([int], True),
                  'reset': (int, True), 'mclk': (int, True), 'mclk_pin': (int, True), 'csiphy': (int, True),
                  'vana': (SUPPLY, False), 'vdig': (SUPPLY, False), 'vio': (SUPPLY, False),
+                 'vaf': (SUPPLY, False), 'vcust1': (SUPPLY, False),
                  'focus_motor': (('dw9800',), False), 'focus_supply': (FOCUS_SUPPLY, False), 'upside_down': (bool, False)}
 CAMERA_SENSORS_MOST = 4         # (struct hakios_board's room)
 BOARD_SCHEMA = {
@@ -195,6 +197,7 @@ KEY_WITH_UNDERSCORE = re.compile(r'(?<![\w.])(' + '|'.join(sorted(
 FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virtio': ('virtio',), 'cpufreq-scmi': ('scmi_perf',), 'cpufreq-epss': ('cpufreq',), 'display-scan': ('display',), 'buttons-pmic': ('spmi',),
                  'torch-pm8350c': ('spmi',), 'ddr-rpmh': ('rpmh',),
                  'camera-sm7325': ('spmi', 'pins', 'clocks', 'rpmh', 'smmu', 'camera'),
+                 'camera-sm8350': ('spmi', 'pins', 'clocks', 'rpmh', 'smmu', 'camera'),
                  'gpu-a660': ('adreno', 'clocks', 'rpmh'),
                  # the part drivers that drive the SoC's pins, switch a bus's clocks on in the GCC, ask RPMh
                  # for a part's supply, and give a device its addresses in the SMMU
@@ -207,8 +210,8 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
                  'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh')}
 # ... and the stream of the SMMU that a part's DMA comes in on: [stream ID, mask], from the device tree's iommus
-STREAM_OF = {'speaker-aw88261': 'audio_stream', 'speaker-tfa9874': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'camera-sm7325': 'camera_stream'}
-WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'camera-sm7325')    # ... these through the arbiter's channels as well
+STREAM_OF = {'speaker-aw88261': 'audio_stream', 'speaker-tfa9874': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'camera-sm7325': 'camera_stream', 'camera-sm8350': 'camera_stream'}
+WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'camera-sm7325', 'camera-sm8350')    # ... these through the arbiter's channels as well
 # The boot arguments that start a feature's driver, as a porter is to try them: the level that only looks
 # first where there is one. (Documentation/boot-args.md has every argument; a test holds these names to it.)
 FEATURE_BOOTARGS = {
@@ -235,6 +238,7 @@ FEATURE_BOOTARGS = {
     'imu-bmi160': 'sensors=1 looks; sensors=2 follows the orientation',
     'torch-pm8350c': 'torch=1 looks; torch=3 is the light for Darwin',
     'camera-sm7325': 'cam=N',
+    'camera-sm8350': 'cam=N',
     'wifi-wcn6750': 'wifi=1',
     'mic-wcd938x': 'mic=N with adsp=1',
     'modem-sm7325': 'modem=1',
@@ -246,7 +250,7 @@ PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'came
 # ... and of the board's own file
 FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'adsp': 'adsp', 'slpi': 'slpi', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
                           'haptic-aw86927': 'haptic', 'haptic-aw8697': 'haptic', 'speaker-aw88261': 'speaker', 'speaker-tfa9874': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
-                          'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'touch-synaptics-tcm': 'touch_i2c', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
+                          'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'touch-synaptics-tcm': 'touch_i2c', 'camera-sm7325': 'camera', 'camera-sm8350': 'camera', 'imu-lsm6dso': 'imu',
                           'imu-bmi160': 'imu', 'bluetooth-wcn6750': 'bt_wcn6750'}
 # ... and what a controller's driver uses of [touch] beyond what every one needs
 TOUCH_NEEDS = {'touch-goodix': ('analog_enable', 'vendor_pins', 'coordinates'), 'touch-ft3658u': ('analog_supply',)}
@@ -541,13 +545,17 @@ def check_file(path, data, schema, problems):
 
 
 def supply_of(text):
-    """A sensor's supply as the board says it: (kind, ldo, mV, gpio, ramp in us); kind 0 none, 1 an LDO, 2 a pin."""
+    """A sensor's supply as the board says it: (kind, ldo, mV, gpio_or_ppid, ramp_us, rpmh_name)."""
     if text is None:
-        return (0, 0, 0, 0, 0)
+        return (0, 0, 0, 0, 0, '')
     found = SUPPLY.fullmatch(text)
     if found[1]:
-        return (1, int(found[1]), int(found[2]), 0, 0)
-    return (2, 0, int(found[4]), int(found[3]), int(found[5]))
+        return (1, int(found[1]), int(found[2]), 0, 0, '')
+    if found[3]:
+        return (2, 0, int(found[4]), int(found[3]), int(found[5]), '')
+    if found[6]:
+        return (3, 0, int(found[7]), int(found[6], 16), int(found[8]), '')
+    return (4, 0, int(found[10]), 0, 0, found[9])
 
 
 def camera_problems(where, cameras, problems):
@@ -556,8 +564,9 @@ def camera_problems(where, cameras, problems):
     pmic = cameras['pmic_pins']
     if len(pmic) != 2 or pmic[0] == pmic[1] or any(not 0 <= pin <= 255 for pin in pmic):
         problems.add(where, 'pmic_pins are the PMIC\'s bus: SDA then SCL, two different pins of the SoC, 0 to 255')
-    if not 0x100 <= cameras['pmic_reset'] <= 0xfff or (cameras['pmic_reset'] & 0xff) < 0x88:
-        problems.add(where, 'pmic_reset is a PMIC\'s GPIO as SPMI slave << 8 | its peripheral\'s high byte: GPIO n is 0x88 + n - 1')
+    rst = cameras['pmic_reset']
+    if not ((0 <= rst <= 255) or (0x100 <= rst <= 0xfff and (rst & 0xff) >= 0x88)):
+        problems.add(where, 'pmic_reset is a TLMM GPIO (0 to 255) or a PMIC GPIO PPID (slave << 8 | high byte >= 0x88)')
     if len(sensors) > CAMERA_SENSORS_MOST:
         problems.add(where, f'{len(sensors)} sensors: the driver has room for {CAMERA_SENSORS_MOST}')
     names = [sensor['name'] for sensor in sensors]
@@ -571,7 +580,13 @@ def camera_problems(where, cameras, problems):
             problems.add(at, 'pins are the CCI master\'s SDA and SCL: two')
         if not 0 <= sensor['mclk'] < CAMERA_CLOCKS or not 0 <= sensor['csiphy'] < CAMERA_CLOCKS:
             problems.add(at, f'mclk and csiphy are numbers of camcc\'s clocks and of the CSI receivers: 0 to {CAMERA_CLOCKS - 1}')
-        switches = [supply_of(sensor.get(key))[3] for key in ('vana', 'vdig', 'vio') if supply_of(sensor.get(key))[0] == 2]
+        switches = []
+        for key in ('vana', 'vdig', 'vio', 'vaf', 'vcust1'):
+            sup = supply_of(sensor.get(key))
+            if sup[0] == 2:
+                switches.append(sup[3])
+            elif sup[0] == 3 and not (0x100 <= sup[3] <= 0xfff and (sup[3] & 0xff) >= 0x88):
+                problems.add(at, f'{key} pgpio {sup[3]:#x}: invalid SPMI PPID')
         wires = list(sensor['pins']) + [sensor['reset'], sensor['mclk_pin']] + switches
         if any(not 0 <= pin <= 255 for pin in wires) or len(set(wires)) != len(wires):
             problems.add(at, 'its pins (the bus\'s two, reset, mclk_pin, a supply\'s switch) are different pins of the SoC, 0 to 255')
@@ -1095,6 +1110,8 @@ def table_text(socs, boards):
                     f'\t\t\t.camcc = {camera["camcc"]:#010x}, .ife = {camera["ife"]:#010x}, '
                     f'.csid = {camera["csid"]:#010x}, .csiphy = {camera["csiphy"]:#010x},',
                     '\t\t\t' + ', '.join(f'.{key} = {camera[key]:#x}' for key in CAMCC_OFFSETS) + ',',
+                    *( ['\t\t\t' + ', '.join(f'.{key} = {camera[key]:#x}' for key in CAMCC_OPT_OFFSETS if key in camera) + ',']
+                       if any(key in camera for key in CAMCC_OPT_OFFSETS) else [] ),
                     f'\t\t\t.mclk_count = {len(camera["mclk_rcg"])}, .csiphy_count = {len(camera["csiphy_branch"])},',
                     *(f'\t\t\t.{key} = {{ {", ".join(f"{v:#x}" for v in camera[key])} }},' for key in CAMCC_LISTS + tuple(CAMCC_PLLS)),
                     '\t\t\t' + ', '.join(f'.{key} = {camera[key]}' for key in CAMCC_SOURCES) + ',',
@@ -1239,8 +1256,11 @@ def table_text(socs, boards):
                     f'.darwin_front = {names.index(cameras["darwin_front"]) if "darwin_front" in cameras else "0xff"},',
                     '\t\t\t.sensors = {']
             for sensor in cameras['sensors']:
-                supplies = ', '.join(f'.{key} = {{ {", ".join(str(v) for v in supply_of(sensor.get(key)))} }}'
-                                     for key in ('vana', 'vdig', 'vio'))
+                supplies = ', '.join(
+                    f'.{key} = {{ {", ".join(str(v) for v in sup[:5])}, {c_string(sup[5])} }}'
+                    for key in ('vana', 'vdig', 'vio', 'vaf', 'vcust1')
+                    for sup in (supply_of(sensor.get(key)),)
+                )
                 out += [f'\t\t\t\t{{ .name = {c_string(sensor["name"])}, .chip = {c_string(sensor["chip"])}, '
                         f'.cci = {sensor["cci"][0]}, .cci_master = {sensor["cci"][1]}, '
                         f'.sda = {sensor["pins"][0]}, .scl = {sensor["pins"][1]}, .reset = {sensor["reset"]},',

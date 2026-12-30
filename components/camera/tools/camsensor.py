@@ -67,25 +67,43 @@ def main():
         v = value(sid)
         return struct.unpack('<%dI' % (len(v) // 4), v)
 
+    # the resolutions: auto-detect 228-byte (SM8350) vs 196-byte (SM7325) layout
+    res_sid = next(s for s in order if syms[s][0] == 'resolutionData')
+    raw = value(res_sid)
+    use_228 = False
+    if len(raw) >= 228 and len(raw) % 228 == 0:
+        w0 = struct.unpack_from('<57I', raw, 0)
+        if w0[3] in syms and syms[w0[3]][0] == 'streamConfiguration' and w0[22] in syms and syms[w0[22]][0] == 'regSetting':
+            use_228 = True
     # the sensor driver's structure: slave address, address/data bytes of the id read, id address, id, mask, power sequences
-    driver = struct.unpack_from('<20I', data, pool)
+    drv_sid = next((s for s in order if syms[s][0] == 'sensorDriverData'), None)
+    drv_off = pool + syms[drv_sid][1] if drv_sid is not None else pool
+    driver = struct.unpack_from('<20I', data, drv_off)
     slave, address_bytes, data_bytes, id_address, chip_id, id_mask = driver[7], driver[8], driver[9], driver[10], driver[11], \
         driver[12]
     power = {}
-    for name, (count, sid) in (('pwrup', driver[14:16]), ('pwrdn', driver[16:18])):
+    pw_slice = (driver[16:18], driver[18:20]) if use_228 else (driver[14:16], driver[16:18])
+    for name, (count, sid) in (('pwrup', pw_slice[0]), ('pwrdn', pw_slice[1])):
         w = words(sid)
         power[name] = [w[i:i + 3] for i in range(0, min(len(w), 3 * count), 3)]
-    # the resolutions: a 196-byte element each
-    res_sid = next(s for s in order if syms[s][0] == 'resolutionData')
-    raw = value(res_sid)
     modes, mode_tables, cfa = [], [], []
-    for k in range(len(raw) // 196):
-        w = struct.unpack_from('<49I', raw, 196 * k)
-        fps = struct.unpack_from('<d', raw, 196 * k + 40)[0]
-        stream = struct.unpack_from('<8I', value(w[2]))
-        data_type, x, y, width, height = stream[1:6]
-        lanes, settle, cphy, writes_sid = w[14], w[17], w[18], w[24]
-        modes.append((width, height, x, y, lanes, cphy, settle, w[7], w[3], w[4], int(fps * 1000), data_type))
+    stride = 228 if use_228 else 196
+    for k in range(len(raw) // stride):
+        if use_228:
+            w = struct.unpack_from('<57I', raw, 228 * k)
+            fps = struct.unpack_from('<d', raw, 228 * k + 48)[0]
+            stream = struct.unpack_from('<8I', value(w[3]))
+            data_type, x, y, width, height = stream[1:6]
+            lanes, settle, cphy, writes_sid = w[14], w[17], w[18], w[22]
+            pclk, llp, fll = w[4], w[5], w[6]
+        else:
+            w = struct.unpack_from('<49I', raw, 196 * k)
+            fps = struct.unpack_from('<d', raw, 196 * k + 40)[0]
+            stream = struct.unpack_from('<8I', value(w[2]))
+            data_type, x, y, width, height = stream[1:6]
+            lanes, settle, cphy, writes_sid = w[14], w[17], w[18], w[24]
+            pclk, llp, fll = w[7], w[3], w[4]
+        modes.append((width, height, x, y, lanes, cphy, settle, pclk, llp, fll, int(fps * 1000), data_type))
         cfa.append(CFA.get(w[0], str(w[0])))
         mode_tables.append(('res%d' % k, regsetting(data, pool, syms, value, writes_sid)))
     lane_sid = next((s for s in order if syms[s][0] == 'laneAssign'), None)
@@ -93,7 +111,7 @@ def main():
 
     roles = {'regToRealGain': ['on', 'off', 'holdon', 'holdoff'], 'initSettings': ['init'], 'testPatternData': ['tpgoff', 'tpgon']}
     tables, after, used = [], '', {}
-    mode_sids = {struct.unpack_from('<49I', raw, 196 * k)[24] for k in range(len(raw) // 196)}
+    mode_sids = {struct.unpack_from('<57I' if use_228 else '<49I', raw, stride * k)[22 if use_228 else 24] for k in range(len(raw) // stride)}
     for sid in order:
         name = syms[sid][0]
         if name != 'regSetting':
@@ -138,7 +156,7 @@ def main():
     print(f'camsensor.py: {sys.argv[2]}: {len(out)} bytes')
 
 
-TYPES = {0: 'MCLK', 1: 'VANA', 2: 'VDIG', 3: 'VIO', 4: 'VAF', 8: 'RESET', 9: 'STANDBY'}
+TYPES = {0: 'MCLK', 1: 'VANA', 2: 'VDIG', 3: 'VIO', 4: 'VAF', 6: 'VCUST1', 8: 'RESET', 9: 'STANDBY'}
 CFA = {0: 'BGGR', 1: 'GBRG', 2: 'GRBG', 3: 'RGGB', 4: 'mono'}
 
 
