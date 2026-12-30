@@ -280,7 +280,7 @@ show_partition(void)
 	count = smem_items(partition, cacheline, found, 256);
 	line[0] = 0;
 	for (unsigned i = 0, at = 0; i < count && at < sizeof(line) - 24; i++) {
-		at += (unsigned)snprintf(line + at, sizeof(line) - at, " %u (%u)", found[i].id, found[i].size);
+		at += (unsigned)snprintf(line + at, sizeof(line) - at, " %u (%u)", found[i].item, found[i].size);
 	}
 	printf("slpi: %u:   items (bytes):%s\n", step, line);
 }
@@ -632,11 +632,15 @@ static void
 image_forget(void)
 {
 	if (image.header != NULL && image.header_owned) {
-		kfree_data((void *)(uintptr_t)image.header, image.header_size);
+		void *data = (void *)(uintptr_t)image.header;
+
+		kfree_data(data, image.header_size);
 	}
 	for (unsigned s = 0; s < image.segments; s++) {
 		if (image.segment[s].file != NULL && image.segment[s].owned_size != 0) {
-			kfree_data((void *)(uintptr_t)image.segment[s].file, image.segment[s].owned_size);
+			void *data = (void *)(uintptr_t)image.segment[s].file;
+
+			kfree_data(data, image.segment[s].owned_size);
 		}
 	}
 	bzero(&image, sizeof(image));
