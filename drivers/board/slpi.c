@@ -889,6 +889,109 @@ dsp_ask_to_stop(uint32_t bound_ms)
 	return false;
 }
 
+#define VRM_VOLTAGE             0
+#define VRM_ENABLE              4
+#define VRM_MODE                8
+#define VRM_MODE_LDO_HPM        7
+
+#include "cmd_db.h"
+#include "rpmh.h"
+
+static vm_offset_t slpi_cmd_db, slpi_rsc;
+static uint32_t slpi_vdd_at, slpi_vddio_at;
+
+static bool
+sensor_rail_on(const char *name, uint32_t mv, uint32_t *asked)
+{
+	const struct hakios_board *board = hakios_board();
+	const struct cmd_db_header *db;
+	uint32_t base;
+	const char *problem;
+
+	if (board == NULL || board->rpmh.cmd_db == 0 || board->rpmh.cmd_db_size == 0 || board->rpmh.rsc == 0) {
+		tell("slpi: sensor rail %s: RPMh or cmd_db missing\n", name);
+		return false;
+	}
+	if (slpi_cmd_db == 0) {
+		slpi_cmd_db = ml_io_map_unmappable(board->rpmh.cmd_db, board->rpmh.cmd_db_size, VM_WIMG_WCOMB);
+	}
+	if (slpi_rsc == 0) {
+		slpi_rsc = ml_io_map(board->rpmh.rsc, 0x10000);
+	}
+	db = (const struct cmd_db_header *)slpi_cmd_db;
+	if (!hakios_cmd_db_valid(db) || slpi_rsc == 0) {
+		tell("slpi: sensor rail %s: invalid cmd_db or unmapped RSC\n", name);
+		return false;
+	}
+	base = hakios_cmd_db_address(db, board->rpmh.cmd_db_size, name);
+	if (base == 0 || ((base >> 16) & 0xf) != 4) {
+		tell("slpi: sensor rail %s: no VRM resource (address %#x)\n", name, base);
+		return false;
+	}
+	uint32_t address[3] = { base + VRM_VOLTAGE, base + VRM_ENABLE, base + VRM_MODE };
+	uint32_t data[3] = { mv, 1, VRM_MODE_LDO_HPM };
+
+	problem = hakios_rpmh_send_shared(slpi_rsc, board->rpmh.tcs_offset, address, data, 3, leaving);
+	if (problem == NULL) {
+		*asked = base;
+	}
+	tell("slpi: sensor rail %s at %#x: %u mV (%s)\n", name, base, mv, problem != NULL ? problem : "on");
+	return problem == NULL;
+}
+
+static void
+sensor_rail_off(const char *name, uint32_t *asked)
+{
+	const struct hakios_board *board = hakios_board();
+	uint32_t address, off = 0;
+
+	if (*asked == 0 || slpi_rsc == 0 || board == NULL) {
+		return;
+	}
+	address = *asked + VRM_ENABLE;
+	*asked = 0;
+	(void)hakios_rpmh_send_shared(slpi_rsc, board->rpmh.tcs_offset, &address, &off, 1, leaving);
+	tell("slpi: sensor rail %s: off\n", name);
+}
+
+static void
+sensor_rails_on(void)
+{
+	const struct hakios_board *board = hakios_board();
+
+	if (board == NULL) {
+		return;
+	}
+	bool has_vdd = (board->slpi.vdd_supply != NULL && board->slpi.vdd_mv != 0);
+	bool has_vddio = (board->slpi.vddio_supply != NULL && board->slpi.vddio_mv != 0);
+
+	if (has_vdd && slpi_vdd_at == 0) {
+		(void)sensor_rail_on(board->slpi.vdd_supply, board->slpi.vdd_mv, &slpi_vdd_at);
+	}
+	if (has_vdd && has_vddio) {
+		sleep_ms(10);
+	}
+	if (has_vddio && slpi_vddio_at == 0) {
+		(void)sensor_rail_on(board->slpi.vddio_supply, board->slpi.vddio_mv, &slpi_vddio_at);
+	}
+}
+
+static void
+sensor_rails_off(void)
+{
+	const struct hakios_board *board = hakios_board();
+
+	if (board == NULL) {
+		return;
+	}
+	if (board->slpi.vddio_supply != NULL) {
+		sensor_rail_off(board->slpi.vddio_supply, &slpi_vddio_at);
+	}
+	if (board->slpi.vdd_supply != NULL) {
+		sensor_rail_off(board->slpi.vdd_supply, &slpi_vdd_at);
+	}
+}
+
 static void link_stop(void);
 
 static bool
@@ -918,6 +1021,7 @@ dsp_shutdown(const char *why)
 		hakios_lpass_rails_vote(rsc_phys, false, leaving);
 		rails_asked = false;
 	}
+	sensor_rails_off();
 	return true;
 }
 
@@ -1182,7 +1286,9 @@ step_start(void)
 	put(&ipcc, "listened for", IPCC_ENABLE, IPCC_DSPS << 16 | IPCC_GLINK);
 	bzero(&doorbell, sizeof(doorbell));
 	lck_mtx_lock(&dsp_lock);
+	sensor_rails_on();
 	if (!hakios_lpass_rails_vote(rsc_phys, true, false)) {
+		sensor_rails_off();
 		lck_mtx_unlock(&dsp_lock);
 		tell("slpi: %u: failed to vote shared lcx/lmx rails\n", step);
 		return false;
@@ -1191,6 +1297,7 @@ step_start(void)
 	if (!mailbox_send("{class: image, res: load_state, name: slpi, val: on}")) {
 		hakios_lpass_rails_vote(rsc_phys, false, false);
 		rails_asked = false;
+		sensor_rails_off();
 		lck_mtx_unlock(&dsp_lock);
 		return false;
 	}
@@ -1202,6 +1309,7 @@ step_start(void)
 		mailbox_send("{class: image, res: load_state, name: slpi, val: off}");
 		hakios_lpass_rails_vote(rsc_phys, false, false);
 		rails_asked = false;
+		sensor_rails_off();
 		lck_mtx_unlock(&dsp_lock);
 		return false;
 	}

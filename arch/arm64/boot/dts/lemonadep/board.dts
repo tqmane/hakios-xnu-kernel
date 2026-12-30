@@ -97,12 +97,17 @@
 
 	// Dedicated Sensors DSP (pil_slpi_region@88200000, size 0x01500000, PAS 12, SMEM PID 3).
 	// SSC + FastRPC sdsprpc (compute_cb13 stream 0x541, IOVA pool 0x80000000).
+	// Sensor chip rails per live FDT qcom,msm-ssc-sensors & drivers/soc/qcom/sensors_ssc.c.
 	slpi {
 		firmware = "fw";
 		memory = <0x88200000>;
 		memory-size = <0x01500000>;
 		fastrpc-stream = <0x541>;
 		fastrpc-iova = <0x80000000>;
+		vdd-supply = "ldoc7";
+		vdd-mv = <3008>;
+		vddio-supply = "ldoc2";
+		vddio-mv = <1800>;
 	};
 
 	mic {

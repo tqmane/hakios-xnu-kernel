@@ -164,7 +164,9 @@ BOARD_SCHEMA = {
     'adsp': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True),
              'charge_counter_divisor': (int, False), 'battmgr_sm8350': (bool, False)},
     'slpi': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True),
-             'fastrpc_stream': (int, True), 'fastrpc_iova': (int, True)},
+             'fastrpc_stream': (int, True), 'fastrpc_iova': (int, True),
+             'vdd_supply': (str, False), 'vdd_mv': (int, False),
+             'vddio_supply': (str, False), 'vddio_mv': (int, False)},
     'gpu': {'model': (str, True), 'chip_id': (int, True), 'firmware': (str, True), 'gmem_kb': (int, True),
             'primitive_fifo': (int, True), 'hang_cycles': (int, True), 'uche_cmdq_config': (int, False),
             'speed_fuse': (int, True), 'gaming_fuse': (int, True), 'highest_bank_bit': (int, True),
@@ -1207,10 +1209,14 @@ def table_text(socs, boards):
                        f'.battmgr_sm8350 = {int(adsp.get("battmgr_sm8350", False))} }},')
         slpi = board.get('slpi')
         if slpi:
+            vdd = c_string(slpi["vdd_supply"]) if slpi.get("vdd_supply") else "NULL"
+            vddio = c_string(slpi["vddio_supply"]) if slpi.get("vddio_supply") else "NULL"
             out.append(f'\t\t.slpi = {{ .firmware = {c_string(slpi["firmware"])}, .memory = {slpi["memory"]:#010x}, '
                        f'.memory_size = {slpi["memory_size"]:#010x}, '
                        f'.fastrpc_stream = {slpi["fastrpc_stream"]:#x}, '
-                       f'.fastrpc_iova = {slpi["fastrpc_iova"]:#010x} }},')
+                       f'.fastrpc_iova = {slpi["fastrpc_iova"]:#010x}, '
+                       f'.vdd_supply = {vdd}, .vdd_mv = {slpi.get("vdd_mv", 0)}, '
+                       f'.vddio_supply = {vddio}, .vddio_mv = {slpi.get("vddio_mv", 0)} }},')
         radio = board.get('wifi')
         if radio:
             supplies = ", ".join(c_string(name) for name in radio.get("supplies", ["", "", ""]))

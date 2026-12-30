@@ -363,6 +363,10 @@ struct hakios_board {
 		uint32_t memory_size;           /* reserved memory size */
 		uint32_t fastrpc_stream;        /* APPS SMMU stream ID for sdsprpc compute CB (e.g. 0x541) */
 		uint32_t fastrpc_iova;          /* IOVA base for FastRPC pool (e.g. 0x80000000) */
+		const char *vdd_supply;         /* optional RPMh VRM rail for sensor chips (e.g. "ldoc7") */
+		uint32_t vdd_mv;                /* voltage in mV (e.g. 3008) */
+		const char *vddio_supply;       /* optional RPMh VRM I/O rail (e.g. "ldoc2") */
+		uint32_t vddio_mv;              /* voltage in mV (e.g. 1800) */
 	} slpi;
 
 	/* the microphones' codec (board: mic { }) */
