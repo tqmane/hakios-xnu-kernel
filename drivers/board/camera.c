@@ -160,10 +160,10 @@ static const struct chip {
 	{ "S5KHM2SD", "camera-s5khm2sd.tab", REGS_SMIA, 1, 2, true, 32, 0x800 },
 	{ "OV16A1Q", "camera-ov16a1q.tab", REGS_OV16, 3, 0, false, 0x100, 0xf80 },
 	{ "S5K4H7", "camera-s5k4h7.tab", REGS_SMIA, 1, 2, false, 32, 0x200 },
-	{ "IMX789", "camera-imx789.tab", REGS_SMIA, 3, 2, false, 0, 0x3f00 },
-	{ "IMX766", "camera-imx766.tab", REGS_SMIA, 3, 2, false, 0, 0x3f00 },
-	{ "OV08A10", "camera-ov08a10.tab", REGS_OV16, 3, 0, false, 0x100, 0x0f80 },
-	{ "IMX471", "camera-imx471.tab", REGS_SMIA, 3, 2, false, 0, 0x3c0 },
+	{ "IMX789", "camera-imx789.tab", REGS_SMIA, 3, 2, true, 0, 0x3f00 },
+	{ "IMX766", "camera-imx766.tab", REGS_SMIA, 3, 2, true, 0, 0x3f00 },
+	{ "OV08A10", "camera-ov08a10.tab", REGS_OV16, 3, 0, true, 0x100, 0x0f80 },
+	{ "IMX471", "camera-imx471.tab", REGS_SMIA, 3, 2, true, 0, 0x3c0 },
 };
 /* a sensor as the rest of this file works on it: the board's wiring, its chip's ways, its clocks' registers */
 struct sensor_hw {
@@ -3709,8 +3709,8 @@ exposure(const struct ctab_mode *mode)
 		return true;
 	}
 	vblank = vblank > 0x3fff ? 0x3fff : vblank;
-	if (shutter > mode->frame_length + vblank - 40) {
-		shutter = mode->frame_length + vblank - 40;     /* (within the frame's lines, as the sensors want) */
+	if (mode->frame_length + vblank > 48 && shutter > mode->frame_length + vblank - 48) {
+		shutter = mode->frame_length + vblank - 48;     /* (within the frame's lines, as the sensors want) */
 	}
 	if (hw->regs == REGS_OV_PAGED) {
 		gain = gain > 0xf8 ? 0xf8 : gain;
@@ -3719,10 +3719,27 @@ exposure(const struct ctab_mode *mode)
 		    (sensor_write(0x0e, (uint16_t)(shutter >> 8), false) && sensor_write(0x0f, (uint16_t)(shutter & 0xff), false))) &&
 		    (gain == 0 || sensor_write(0x22, (uint16_t)gain, false)) && sensor_write(0xfe, 0x02, false) &&
 		    sensor_write(0xfd, 0x00, false);
+	} else if (hw->regs == REGS_OV16) {
+		if (gain > hw->gain_max) {
+			gain = hw->gain_max;
+		}
+		ok = sensor_table("holdon") &&
+		    (vblank == 0 || (sensor_write(0x380e, (uint16_t)((mode->frame_length + vblank) >> 8), false) &&
+		    sensor_write(0x380f, (uint16_t)((mode->frame_length + vblank) & 0xff), false))) &&
+		    (shutter == 0 || (sensor_write(0x3500, (uint16_t)((shutter >> 16) & 0xf), false) &&
+		    sensor_write(0x3501, (uint16_t)((shutter >> 8) & 0xff), false) &&
+		    sensor_write(0x3502, (uint16_t)(shutter & 0xff), false))) &&
+		    (gain == 0 || (sensor_write(0x3508, (uint16_t)((gain >> 8) & 0x1f), false) &&
+		    sensor_write(0x3509, (uint16_t)(gain & 0xff), false))) &&
+		    sensor_table("holdoff");
 	} else {
-		gain = gain > 0x1000 ? 0x1000 : gain;
-		ok = sensor_table("holdon") && (vblank == 0 || sensor_write(0x0340, (uint16_t)(mode->frame_length + vblank), true)) &&
-		    (shutter == 0 || sensor_write(0x0202, (uint16_t)shutter, true)) && (gain == 0 || sensor_write(0x0204, (uint16_t)gain, true)) &&
+		if (gain > hw->gain_max) {
+			gain = hw->gain_max;
+		}
+		ok = sensor_table("holdon") &&
+		    (vblank == 0 || sensor_write(0x0340, (uint16_t)(mode->frame_length + vblank), true)) &&
+		    (shutter == 0 || sensor_write(0x0202, (uint16_t)shutter, true)) &&
+		    (gain == 0 || sensor_write(0x0204, (uint16_t)gain, true)) &&
 		    sensor_table("holdoff");
 	}
 	if (!ok) {
@@ -3731,6 +3748,35 @@ exposure(const struct ctab_mode *mode)
 	}
 	say("camera: the exposure set to %u lines, gain %#x, %u extra lines a frame\n", shutter, gain, vblank);
 	return true;
+}
+
+static uint32_t
+sensor_read_be(uint16_t reg, unsigned nbytes)
+{
+	uint8_t where[2] = { (uint8_t)(reg >> 8), (uint8_t)reg }, v[2] = { 0, 0 };
+
+	if (!i2c_transfer(&cci_bus, sensor_address(), where, 2, v, nbytes)) {
+		return ~0u;
+	}
+	return nbytes == 1 ? v[0] : ((uint32_t)v[0] << 8 | v[1]);
+}
+
+static void
+sensor_diag_read(void)
+{
+	if (!camera_is_sm8350()) {
+		return;
+	}
+	if (hw->regs == REGS_SMIA) {
+		say("camera: sensor regs: rev=%#x fll=%#x cit=%#x ag=%#x tpg=%#x\n",
+		    sensor_read_be(0x0018, 2), sensor_read_be(0x0340, 2),
+		    sensor_read_be(0x0202, 2), sensor_read_be(0x0204, 2),
+		    sensor_read_be(0x0600, 2));
+	} else if (hw->regs == REGS_OV16) {
+		say("camera: sensor regs: fll=%#x cit=%#x ag=%#x tpg=%#x\n",
+		    sensor_read_be(0x380e, 2), sensor_read_be(0x3501, 2),
+		    sensor_read_be(0x3508, 2), sensor_read_be(0x5081, 1));
+	}
 }
 
 static void
@@ -3809,6 +3855,7 @@ capture_sensor(void)
 	}
 	h->bayer = pattern ? hw->pattern_bayer : hw->bayer;
 	if ((pattern == 0 || sensor_table("tpgon")) && sensor_table("on") && exposure(mode)) {
+		sensor_diag_read();
 		/* frames one after the other into the two places, the last of `wanted' kept (the first ones come before the exposure) */
 		for (unsigned ms = 0, done = 0; ms < 5000 && done < wanted; ms += 2) {
 			sensor_delay(2000);
