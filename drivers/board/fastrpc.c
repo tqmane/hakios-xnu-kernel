@@ -493,7 +493,7 @@ static uint64_t manifest_size;
 
 static struct {
 	bool used, dir, is_scratch;
-	int scratch_idx;
+	int scratch_idx, scratch_pos;
 	const uint8_t *data;            /* a file's bytes, whole */
 	uint64_t size, at;              /* its size and our place in it; a directory's: the place in the manifest */
 	char path[160];                 /* a directory's, with its slash */
@@ -560,14 +560,69 @@ our_path(const char *theirs, char *ours, size_t room)
 }
 
 /* Volatile in-memory scratch files for DSP writes (never touches storage). */
-#define SCRATCH_FILES           8
-#define SCRATCH_CAP             (64 * 1024)
+#define SCRATCH_FILES           1024
+#define SCRATCH_INIT_CAP        512
+#define SCRATCH_MAX_SIZE        (64 * 1024)
+#define SCRATCH_TOTAL_MAX       (8 * 1024 * 1024)
+static uint32_t scratch_total_bytes;
 static struct {
 	bool used, deleted;
 	char path[160];
 	uint8_t *data;
-	uint32_t size;
+	uint32_t size, cap;
 } scratch[SCRATCH_FILES];
+
+static void
+scratch_free_buf(int i)
+{
+	if (scratch[i].data != NULL && scratch[i].cap != 0) {
+		uint8_t *old = scratch[i].data;
+		uint32_t old_cap = scratch[i].cap;
+
+		scratch[i].data = NULL;
+		scratch[i].cap = 0;
+		if (scratch_total_bytes >= old_cap) {
+			scratch_total_bytes -= old_cap;
+		} else {
+			scratch_total_bytes = 0;
+		}
+		kfree_data(old, old_cap);
+	}
+}
+
+static bool
+scratch_ensure(int i, uint32_t need_bytes)
+{
+	uint32_t ncap, delta;
+	uint8_t *nbuf;
+
+	if (need_bytes > SCRATCH_MAX_SIZE) {
+		return false;
+	}
+	if (scratch[i].cap >= need_bytes) {
+		return true;
+	}
+	ncap = scratch[i].cap != 0 ? scratch[i].cap : SCRATCH_INIT_CAP;
+	while (ncap < need_bytes && ncap < SCRATCH_MAX_SIZE) {
+		ncap = (ncap <= SCRATCH_MAX_SIZE / 2) ? ncap * 2 : SCRATCH_MAX_SIZE;
+	}
+	delta = ncap - scratch[i].cap;
+	if (scratch_total_bytes > SCRATCH_TOTAL_MAX || delta > SCRATCH_TOTAL_MAX - scratch_total_bytes) {
+		return false;
+	}
+	nbuf = kalloc_data(ncap, Z_WAITOK | Z_ZERO);
+	if (nbuf == NULL) {
+		return false;
+	}
+	if (scratch[i].data != NULL && scratch[i].size != 0) {
+		memcpy(nbuf, scratch[i].data, scratch[i].size);
+	}
+	scratch_free_buf(i);
+	scratch[i].data = nbuf;
+	scratch[i].cap = ncap;
+	scratch_total_bytes += ncap;
+	return true;
+}
 
 static int
 scratch_find(const char *ours)
@@ -611,15 +666,11 @@ scratch_alloc(const char *ours, bool truncate)
 	}
 	for (int i = 0; i < SCRATCH_FILES; i++) {
 		if (!scratch[i].used) {
-			if (scratch[i].data == NULL) {
-				scratch[i].data = kalloc_data(SCRATCH_CAP, Z_WAITOK | Z_ZERO);
-			}
-			if (scratch[i].data == NULL) {
-				return -1;
-			}
 			scratch[i].used = true;
 			scratch[i].deleted = false;
+			scratch[i].data = NULL;
 			scratch[i].size = 0;
+			scratch[i].cap = 0;
 			strlcpy(scratch[i].path, ours, sizeof(scratch[i].path));
 			return i;
 		}
@@ -667,7 +718,7 @@ file_bytes(const char *path, uint64_t *size)
 	return hakios_adsp_fw_file(name, size);
 }
 
-/* Whether a directory of that name (with its slash) has anything in the manifest. */
+/* Whether a directory of that name (with its slash) has anything in the manifest or active scratch. */
 static bool
 is_dir(const char *dir)
 {
@@ -679,6 +730,11 @@ is_dir(const char *dir)
 		}
 		line = memchr(line, '\n', (size_t)(manifest + manifest_size - line));
 		line = line != NULL ? line + 1 : NULL;
+	}
+	for (int i = 0; i < SCRATCH_FILES; i++) {
+		if (scratch[i].used && !scratch[i].deleted && strncmp(scratch[i].path, dir, n) == 0) {
+			return true;
+		}
 	}
 	return false;
 }
@@ -705,7 +761,7 @@ struct buffers {
 	} b[MAX_ARGS];
 };
 
-static uint32_t opens, reads, writes, refusals, missing;
+static uint32_t opens, reads, writes, renames, refusals, missing;
 
 static uint32_t
 apps_open_path(const char *theirs, const char *mode, uint8_t **out)
@@ -732,9 +788,20 @@ apps_open_path(const char *theirs, const char *mode, uint8_t **out)
 			const uint8_t *fd_bytes = file_bytes(ours, &fsz);
 
 			if (fd_bytes != NULL) {
-				uint32_t cp = (uint32_t)MIN(fsz, (uint64_t)SCRATCH_CAP);
+				uint32_t cp = (uint32_t)MIN(fsz, (uint64_t)SCRATCH_MAX_SIZE);
 
-				memcpy(scratch[si].data, fd_bytes, cp);
+				if (cp != 0 && !scratch_ensure(si, cp)) {
+					hakios_adsp_fw_free(fd_bytes, fsz);
+					scratch[si].used = false;
+					scratch[si].deleted = false;
+					scratch[si].path[0] = 0;
+					refusals++;
+					tell("fastrpc: no RAM scratch memory for \"%s\" (%u B)\n", theirs, cp);
+					return AEE_ENOMEMORY;
+				}
+				if (cp != 0) {
+					memcpy(scratch[si].data, fd_bytes, cp);
+				}
 				scratch[si].size = cp;
 				hakios_adsp_fw_free(fd_bytes, fsz);
 			}
@@ -742,7 +809,8 @@ apps_open_path(const char *theirs, const char *mode, uint8_t **out)
 		files[slot].used = true;
 		files[slot].is_scratch = true;
 		files[slot].scratch_idx = si;
-		files[slot].data = scratch[si].data;
+		files[slot].scratch_pos = 0;
+		files[slot].data = NULL;
 		files[slot].size = scratch[si].size;
 		files[slot].at = (mode[0] == 'a') ? scratch[si].size : 0;
 		{
@@ -758,7 +826,8 @@ apps_open_path(const char *theirs, const char *mode, uint8_t **out)
 		files[slot].used = true;
 		files[slot].is_scratch = true;
 		files[slot].scratch_idx = si;
-		files[slot].data = scratch[si].data;
+		files[slot].scratch_pos = 0;
+		files[slot].data = NULL;
 		files[slot].size = scratch[si].size;
 		files[slot].at = 0;
 		{
@@ -872,17 +941,23 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		return 0;
 	case 4: {       /* fread: {fd, size} -> {read, eof}, the bytes */
 		uint32_t size = word(in, 4), n;
+		const uint8_t *src_data;
 
 		fd = word(in, 0);
 		if (fd >= FILES || !files[fd].used || files[fd].dir || out_length[0] < 8 || out_length[1] < size) {
 			return AEE_EBADPARM;
 		}
 		if (files[fd].is_scratch) {
-			files[fd].size = scratch[files[fd].scratch_idx].size;
+			int si = files[fd].scratch_idx;
+
+			files[fd].size = scratch[si].size;
+			src_data = scratch[si].data;
+		} else {
+			src_data = files[fd].data;
 		}
 		n = files[fd].at >= files[fd].size ? 0 : (uint32_t)MIN((uint64_t)size, files[fd].size - files[fd].at);
-		if (n != 0 && files[fd].data != NULL) {
-			memcpy(out[1], files[fd].data + files[fd].at, n);
+		if (n != 0 && src_data != NULL) {
+			memcpy(out[1], src_data + files[fd].at, n);
 		}
 		files[fd].at += n;
 		memcpy(out[0], &n, 4);
@@ -901,21 +976,28 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		int si = files[fd].scratch_idx;
 
 		n = in->b[1].length;
-		if (files[fd].at >= SCRATCH_CAP) {
+		if (files[fd].at >= SCRATCH_MAX_SIZE) {
 			n = 0;
 			eof = 1;
 		} else {
-			uint32_t room = SCRATCH_CAP - (uint32_t)files[fd].at;
+			uint32_t room = SCRATCH_MAX_SIZE - (uint32_t)files[fd].at;
 
 			if (n > room) {
 				n = room;
 				eof = 1;
 			}
 			if (n != 0) {
+				uint32_t end_pos = (uint32_t)files[fd].at + n;
+
+				if (!scratch_ensure(si, end_pos)) {
+					refusals++;
+					tell("fastrpc: no RAM scratch memory to grow \"%s\" to %u B\n", scratch[si].path, end_pos);
+					return AEE_ENOMEMORY;
+				}
 				memcpy(scratch[si].data + files[fd].at, in->b[1].data, n);
-				files[fd].at += n;
-				if (files[fd].at > scratch[si].size) {
-					scratch[si].size = (uint32_t)files[fd].at;
+				files[fd].at = end_pos;
+				if (end_pos > scratch[si].size) {
+					scratch[si].size = end_pos;
 				}
 				files[fd].size = scratch[si].size;
 			}
@@ -976,6 +1058,9 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		if (fd >= FILES || !files[fd].used || files[fd].dir || out_length[0] < 4) {
 			return AEE_EBADPARM;
 		}
+		if (files[fd].is_scratch) {
+			files[fd].size = scratch[files[fd].scratch_idx].size;
+		}
 		eof = files[fd].at >= files[fd].size ? 1 : 0;
 		memcpy(out[0], &eof, 4);
 		return 0;
@@ -1028,8 +1113,15 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		int si = scratch_find(ours);
 
 		if (si >= 0) {
-			scratch[si].deleted = true;
+			scratch_free_buf(si);
 			scratch[si].size = 0;
+			if (in_manifest(ours)) {
+				scratch[si].deleted = true;
+			} else {
+				scratch[si].used = false;
+				scratch[si].deleted = false;
+				scratch[si].path[0] = 0;
+			}
 		} else if (in_manifest(ours)) {
 			si = scratch_alloc(ours, true);
 			if (si >= 0) {
@@ -1058,6 +1150,7 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		files[slot].used = true;
 		files[slot].dir = true;
 		files[slot].at = 0;
+		files[slot].scratch_pos = 0;
 		strlcpy(files[slot].path, ours, sizeof(files[slot].path));
 		dir = (uint64_t)slot;
 		memcpy(out[0], &dir, 8);
@@ -1087,16 +1180,42 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		bzero(out[0], 264);
 		n = strlen(files[dir].path);
 		/* the next line of the manifest in that directory, itself (a file) or the first part of its path (a directory
-		 * under it): each name once (the manifest's lines are sorted, so a directory's files are together) */
+		 * under it): each name once (the manifest's lines are sorted, so a directory's files are together), then any
+		 * active direct-child scratch files not already in the manifest */
 		for (;;) {
-			const char *line = manifest + files[dir].at, *end, *slash;
+			const char *line, *end, *slash;
 			char name[256];
 			size_t k;
 
 			if (files[dir].at >= manifest_size) {
-				eof = 1;
+				bool emitted = false;
+
+				while (files[dir].scratch_pos < SCRATCH_FILES) {
+					int si = files[dir].scratch_pos++;
+					const char *rest;
+
+					if (!scratch[si].used || scratch[si].deleted ||
+					    strncmp(scratch[si].path, files[dir].path, n) != 0) {
+						continue;
+					}
+					rest = scratch[si].path + n;
+					if (rest[0] == 0 || strchr(rest, '/') != NULL || in_manifest(scratch[si].path)) {
+						continue;
+					}
+					k = strlen(rest);
+					if (k >= sizeof(name)) {
+						continue;
+					}
+					memcpy(out[0] + 4, rest, k + 1);
+					emitted = true;
+					break;
+				}
+				if (!emitted) {
+					eof = 1;
+				}
 				break;
 			}
+			line = manifest + files[dir].at;
 			end = memchr(line, '\n', (size_t)(manifest_size - files[dir].at));
 			end = end != NULL ? end : manifest + manifest_size;
 			files[dir].at = (uint64_t)(end - manifest) + 1;
@@ -1120,6 +1239,16 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 					next = e != NULL ? e + 1 : manifest + manifest_size;
 				}
 				files[dir].at = (uint64_t)(next - manifest);
+			} else {
+				char full[200];
+
+				if (n + k < sizeof(full)) {
+					memcpy(full, files[dir].path, n);
+					memcpy(full + n, name, k + 1);
+					if (scratch_is_deleted(full)) {
+						continue;
+					}
+				}
 			}
 			memcpy(out[0] + 4, name, k + 1);
 			break;
@@ -1173,12 +1302,22 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 	}
 	case 32: {      /* ftrunc: {fd, offset} */
 		uint32_t offset = word(in, 4);
+		int si;
 
 		fd = word(in, 0);
-		if (fd >= FILES || !files[fd].used || !files[fd].is_scratch || offset > SCRATCH_CAP) {
+		if (fd >= FILES || !files[fd].used || !files[fd].is_scratch || offset > SCRATCH_MAX_SIZE) {
 			return AEE_EBADPARM;
 		}
-		scratch[files[fd].scratch_idx].size = offset;
+		si = files[fd].scratch_idx;
+		if (offset > scratch[si].size) {
+			if (!scratch_ensure(si, offset)) {
+				refusals++;
+				tell("fastrpc: no RAM scratch memory to extend \"%s\" to %u B\n", scratch[si].path, offset);
+				return AEE_ENOMEMORY;
+			}
+			bzero(scratch[si].data + scratch[si].size, offset - scratch[si].size);
+		}
+		scratch[si].size = offset;
 		files[fd].size = offset;
 		return 0;
 	}
@@ -1192,13 +1331,38 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		int src = scratch_find(ours);
 
 		if (src >= 0) {
-			int dst = scratch_find(new_ours);
+			if (strcmp(ours, new_ours) != 0) {
+				int dst = scratch_find(new_ours);
 
-			if (dst >= 0 && dst != src) {
-				scratch[dst].deleted = true;
-				scratch[dst].size = 0;
+				if (dst >= 0 && dst != src) {
+					scratch_free_buf(dst);
+					scratch[dst].used = false;
+					scratch[dst].deleted = false;
+					scratch[dst].size = 0;
+					scratch[dst].path[0] = 0;
+				}
+				for (int i = 0; i < SCRATCH_FILES; i++) {
+					if (i != src && scratch[i].used && scratch[i].deleted &&
+					    strcmp(scratch[i].path, new_ours) == 0) {
+						scratch[i].used = false;
+						scratch[i].deleted = false;
+						scratch[i].size = 0;
+						scratch[i].path[0] = 0;
+					}
+				}
+				strlcpy(scratch[src].path, new_ours, sizeof(scratch[src].path));
+				if (in_manifest(ours)) {
+					int ti = scratch_alloc(ours, true);
+
+					if (ti >= 0) {
+						scratch[ti].deleted = true;
+					}
+				}
 			}
-			strlcpy(scratch[src].path, new_ours, sizeof(scratch[src].path));
+			if (renames < 16) {
+				tell("fastrpc: renamed \"%s\" -> \"%s\" (%u B)\n", theirs, new_theirs, scratch[src].size);
+			}
+			renames++;
 			return 0;
 		}
 		return AEE_EFAILED;
@@ -1495,15 +1659,22 @@ frpc_thread(__unused void *parameter, __unused wait_result_t result)
 		    handle_out == 2 ? apps_mem(method, &in, out, out_length) : AEE_EUNSUPPORTED;
 		packed_length = pack(out_packed, NEXT_OUT, out, out_length, count_out);
 		if (calls == 1 || calls % 200 == 0) {
-			tell("fastrpc: %u calls of the DSP's served: %u files opened, %u reads, %u not here, %u refused\n", calls, opens, reads,
-			    missing, refusals);
+			tell("fastrpc: %u calls of the DSP's served: %u files opened, %u reads, %u writes, %u renames, %u KB scratch, "
+			    "%u not here, %u refused\n", calls, opens, reads, writes, renames, scratch_total_bytes / 1024, missing, refusals);
 		}
 	}
 out:
-	tell("fastrpc: the sensors' domain served for %u calls: %u files opened, %u reads, %u not here, %u refused\n", calls, opens, reads,
-	    missing, refusals);
+	tell("fastrpc: the sensors' domain served for %u calls: %u files opened, %u reads, %u writes, %u renames, %u KB scratch, "
+	    "%u not here, %u refused\n", calls, opens, reads, writes, renames, scratch_total_bytes / 1024, missing, refusals);
 	for (unsigned i = 0; i < FILES; i++) {
 		file_close(i);
+	}
+	for (int i = 0; i < SCRATCH_FILES; i++) {
+		scratch_free_buf(i);
+		scratch[i].used = false;
+		scratch[i].deleted = false;
+		scratch[i].size = 0;
+		scratch[i].path[0] = 0;
 	}
 	for (unsigned i = 0; i < MAX_ARGS; i++) {
 		if (out[i] != NULL) {
