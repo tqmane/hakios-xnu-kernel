@@ -58,6 +58,8 @@ extern void hakios_qmi_set_transport(const struct hakios_qrtr_ops *ops);
 extern int hakios_lx_start(void);
 extern void hakios_lx_stop(void);
 extern void hakios_lx_net_early(void);
+extern uint32_t hakios_wifi_option(const char *name);
+extern void hakios_wifi_join_given(void);
 
 /* Dedicated exact 32-bit MMIO accessors for APPS SMMU (Gunyah EL2 hypervisor trap). */
 static uint32_t __attribute__((noinline))
@@ -1818,6 +1820,7 @@ step8_mhi_boot_amss(void)
 	mhi_ring_db(mhi_chdboff + 8u * MHI_DEV_WAKE_DB, 1ULL);
 	tell("step 8: AMSS MISSION MODE REACHED (DEV_WAKE=1); done\n");
 	mhi_amss_up = true;
+	sleep_ms(50);
 	return true;
 }
 
@@ -2595,10 +2598,13 @@ mhi_start_channel(uint32_t chid, uint32_t dir, uint32_t ring_off, uint32_t els)
 	FlushPoC_DcacheRegion((vm_offset_t)&cmd_ctxt[0], sizeof(struct mhi_cmd_ctxt));
 	__asm__ volatile ("dsb sy" ::: "memory");
 
+	if (mhi_chdboff != 0u) {
+		mhi_ring_db(mhi_chdboff + 8u * MHI_DEV_WAKE_DB, 1ULL);
+	}
 	wr(bar0_base + MHI_CRDB_HIGHER, (uint32_t)(next_wp >> 32));
 	wr(bar0_base + MHI_CRDB_LOWER, (uint32_t)next_wp);
 
-	for (unsigned ms = 0; ms < 2000u; ms += 10u) {
+	for (unsigned ms = 0; ms < 5000u; ms += 10u) {
 		seen_code = 0u;
 		drain_er(0, true, &seen_ch, &seen_code, NULL, NULL, NULL);
 		if (seen_code != 0u) {
@@ -2761,6 +2767,9 @@ step10_ath11k(void)
 	}
 	smmu_check_fault("step10");
 	tell("step 10: hakios_lx_start() returned %d\n", err);
+	if (err == 0 && hakios_wifi_option("wifi_station") != 0 && !stopping) {
+		hakios_wifi_join_given();
+	}
 	return err == 0;
 }
 
@@ -2807,14 +2816,23 @@ hakios_pcie_qca6490_init(void)
 	uint32_t val = 0;
 
 	if (!PE_parse_boot_argn("wifi_pcie", &val, sizeof(val)) || val == 0) {
-		return;
+		uint32_t wifi_on = 0;
+
+		if (hakios_board()->wifi.radio_model == 1u &&
+		    PE_parse_boot_argn("wifi", &wifi_on, sizeof(wifi_on)) && wifi_on == 1u) {
+			val = 10u;
+			want_msi = 1u;
+		} else {
+			return;
+		}
+	} else {
+		want_msi = 0;
 	}
 	if (val > 10u) {
 		val = 10u;
 	}
 	target_step = val;
 	bt_active = 0;
-	want_msi = 0;
 	force_fw_v1 = 0;
 	force_fw_v2 = 0;
 	PE_parse_boot_argn("bt", &bt_active, sizeof(bt_active));

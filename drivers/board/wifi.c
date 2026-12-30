@@ -355,6 +355,9 @@ hakios_wifi_option(const char *name)
 	}
 	for (unsigned i = 0; whole && i < sizeof(stands_for) / sizeof(stands_for[0]); i++) {
 		if (strcmp(name, stands_for[i].name) == 0) {
+			if (hakios_board()->wifi.radio_model == 1u && strcmp(name, "wifi_irq") == 0) {
+				return 0;
+			}
 			return stands_for[i].value;
 		}
 	}
@@ -3916,13 +3919,24 @@ extern void hakios_pcie_qca6490_quiesce(void);
 void
 hakios_wifi_stop(void)
 {
-	hakios_pcie_qca6490_stop();
 	/*
 	 * (a radio that is still on its way up is told to go no further, and the step it is in is let end first: within
 	 * seconds -- the driver's start, which waits up to a minute for a calibration, looks at `ending` while it waits.
 	 * Forty seconds at the most)
 	 */
 	ending = true;
+	if (hakios_board()->wifi.radio_model == 1u) {
+		if (hakios_sta_ask_leave() == 0) {
+			for (unsigned ms = 0; hakios_sta_busy() && ms < 1000; ms += 10) {
+				sleep_ms(10);
+			}
+			tell("wifi: the network is left before the radio goes off\n");
+		}
+		hakios_apple80211_summary();
+		hakios_pcie_qca6490_stop();
+		return;
+	}
+	hakios_pcie_qca6490_stop();
 	for (unsigned ms = 0; whole_runs && ms < 40000; ms += 10) {
 		sleep_ms(10);
 	}
@@ -4047,6 +4061,12 @@ join_given(uint64_t began)
 	kfree_data(state, sizeof(*state));
 }
 
+void
+hakios_wifi_join_given(void)
+{
+	join_given(now_us());
+}
+
 /*
  * wifi=1: the whole of it on a thread of its own, so that the system starts meanwhile (the
  * firmware's calibration alone takes seven seconds). The steps that only look are left out.
@@ -4121,6 +4141,12 @@ hakios_wifi_init(void)
 	}
 	if (last_step == 0 && on != 1) {
 		printf("wifi: wifi=%u is not understood: wifi=1 turns the radio on, wifi_step=N goes the first N steps of that\n", on);
+		return;
+	}
+	if (last_step == 0 && on == 1 && hakios_board()->wifi.radio_model == 1u) {
+		whole = true;
+		quiet = !(PE_parse_boot_argn("wifi_loud", &back, sizeof(back)) && back);
+		hakios_pcie_qca6490_init();
 		return;
 	}
 	if (!hakios_board_has(HAKIOS_HAS_WIFI_WCN6750)) {
