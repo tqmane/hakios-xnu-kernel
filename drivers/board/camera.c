@@ -1245,6 +1245,7 @@ enum rpmh_sent {
 	RPMH_DONE,
 };
 static enum rpmh_sent rpmh_write(unsigned n, const uint32_t *addresses, const uint32_t *values);
+static bool sm8350_parent_rails_up(void);
 
 static bool
 supply_on(const struct hakios_camera_supply *s)
@@ -1618,6 +1619,9 @@ power_up(void)
 		return false;
 	}
 	powered = true;
+	if (!sm8350_parent_rails_up()) {
+		return false;
+	}
 	if (!pm8008_up()) {
 		return false;
 	}
@@ -1625,6 +1629,9 @@ power_up(void)
 		if (!power_step(&e[i], true)) {
 			return false;
 		}
+	}
+	if (camera_is_sm8350()) {
+		wait_ms(5);
 	}
 	say("camera: the %s sensor powered up (%u steps)\n", hw->name, count);
 	return true;
@@ -2061,6 +2068,57 @@ csiphy_rails(bool on)
 		}
 	}
 	return ok;
+}
+
+/*
+ * SM8350 shared parent rails needed at full voltage/PWM mode for rear sensors:
+ * bobc1 (pm8350c_bob) raised from boot 3008 mV to 3200 mV (PWM) and smpc1 (pm8350c_s1)
+ * held at 1880 mV (PWM). Shared with pm8008i_l3, Wi-Fi/BT, and audio: never turned off.
+ */
+static bool parent_rails_voted;
+
+static bool
+sm8350_parent_rails_up(void)
+{
+	static const struct {
+		const char *    name;
+		uint32_t        mv;
+	} spec[2] = {
+		{ "bobc1", 3200 },
+		{ "smpc1", 1880 },
+	};
+
+	if (!camera_is_sm8350() || parent_rails_voted) {
+		return true;
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		uint16_t levels[1];
+		unsigned count;
+		uint32_t base, addresses[3], values[3];
+		enum rpmh_sent sent;
+
+		if ((base = rpmh_resource(spec[i].name, levels, 1, &count)) == 0) {
+			say("camera: RPMh has no %s (parent supply)\n", spec[i].name);
+			give_up("a camera parent rail not found in cmd_db");
+			return false;
+		}
+		addresses[0] = base + VRM_VOLTAGE;
+		values[0] = spec[i].mv;
+		addresses[1] = base + VRM_MODE;
+		values[1] = VRM_MODE_HPM;
+		addresses[2] = base + VRM_ENABLE;
+		values[2] = 1;
+		sent = rpmh_write(3, addresses, values);
+		say("camera: RPMh %s parent %s (%#x) %u mV\n",
+		    sent == RPMH_DONE ? "took" : sent == RPMH_NOT_SENT ? "WAS NOT ASKED FOR" : "DID NOT TAKE",
+		    spec[i].name, base, spec[i].mv);
+		if (sent != RPMH_DONE) {
+			give_up("RPMh did not take a camera parent rail");
+			return false;
+		}
+	}
+	parent_rails_voted = true;
+	return true;
 }
 
 /* camcc's PLL0 (Lucid; where it is: the SoC file's camera { } pll0): the registers of clk-alpha-pll.c's Lucid layout */
@@ -3762,19 +3820,20 @@ sensor_read_be(uint16_t reg, unsigned nbytes)
 }
 
 static void
-sensor_diag_read(void)
+sensor_diag_read(const char *when)
 {
 	if (!camera_is_sm8350()) {
 		return;
 	}
 	if (hw->regs == REGS_SMIA) {
-		say("camera: sensor regs: rev=%#x fll=%#x cit=%#x ag=%#x tpg=%#x\n",
-		    sensor_read_be(0x0018, 2), sensor_read_be(0x0340, 2),
+		say("camera: sensor regs (%s): rev=%#x fll=%#x cit=%#x ag=%#x dg=%#x hdr=%#x tpg=%#x\n",
+		    when, sensor_read_be(0x0018, 2), sensor_read_be(0x0340, 2),
 		    sensor_read_be(0x0202, 2), sensor_read_be(0x0204, 2),
+		    sensor_read_be(0x020e, 2), sensor_read_be(0x0220, 1),
 		    sensor_read_be(0x0600, 2));
 	} else if (hw->regs == REGS_OV16) {
-		say("camera: sensor regs: fll=%#x cit=%#x ag=%#x tpg=%#x\n",
-		    sensor_read_be(0x380e, 2), sensor_read_be(0x3501, 2),
+		say("camera: sensor regs (%s): fll=%#x cit=%#x ag=%#x tpg=%#x\n",
+		    when, sensor_read_be(0x380e, 2), sensor_read_be(0x3501, 2),
 		    sensor_read_be(0x3508, 2), sensor_read_be(0x5081, 1));
 	}
 }
@@ -3848,14 +3907,20 @@ capture_sensor(void)
 	 */
 	uint32_t tpg_count = 0;
 	const struct ctab_entry *tpgon = ctab_find("tpgon", &tpg_count);
+	bool smia_custom_pat = pattern >= 2 && hw->regs == REGS_SMIA;
+	bool pat_ok;
 
-	if (pattern && (tpgon == NULL || tpg_count == 0 || tpgon[0].address == 0)) {
+	if (pattern && !smia_custom_pat && (tpgon == NULL || tpg_count == 0 || tpgon[0].address == 0)) {
 		say("camera: cam_pattern=1: the %s sensor's module file has no colour bars of its own: its picture\n", hw->name);
 		pattern = 0;
 	}
 	h->bayer = pattern ? hw->pattern_bayer : hw->bayer;
-	if ((pattern == 0 || sensor_table("tpgon")) && sensor_table("on") && exposure(mode)) {
-		sensor_diag_read();
+	pat_ok = pattern == 0 || (smia_custom_pat ? sensor_write(0x0600, (uint16_t)pattern, true) : sensor_table("tpgon"));
+	if (smia_custom_pat && pat_ok) {
+		say("camera: sensor test pattern 0x0600 <- %#x\n", pattern);
+	}
+	if (pat_ok && sensor_table("on") && exposure(mode)) {
+		sensor_diag_read("before");
 		/* frames one after the other into the two places, the last of `wanted' kept (the first ones come before the exposure) */
 		for (unsigned ms = 0, done = 0; ms < 5000 && done < wanted; ms += 2) {
 			sensor_delay(2000);
@@ -3879,6 +3944,7 @@ capture_sensor(void)
 		}
 		show_paths("after the frames");
 		show_csiphy("after the frames");
+		sensor_diag_read("after");
 		(void)sensor_table("off");
 	}
 	smmu_faults();
