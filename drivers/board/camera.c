@@ -1313,9 +1313,6 @@ supply_on(const struct hakios_camera_supply *s)
 		uint32_t base, addresses[3], values[3];
 		enum rpmh_sent sent;
 
-		if (rsc == 0) {
-			rsc = ml_io_map(RSC_PHYS, 0x10000);
-		}
 		base = rpmh_resource(s->rpmh_name, levels, 1, &count);
 		if (base == 0 || ((base >> 16) & 0xf) != 4) {
 			say("camera: RPMh supply %s: no VRM resource (base %#x)\n", s->rpmh_name, base);
@@ -1917,8 +1914,13 @@ rail_position(const char *name, uint32_t level, uint32_t *address)
 static enum rpmh_sent
 rpmh_write(unsigned n, const uint32_t *addresses, const uint32_t *values)
 {
-	vm_offset_t tcs = rsc + RSC_TCS(CAMERA_TCS);
+	vm_offset_t tcs;
 	uint32_t done = 0, all = (1u << n) - 1;
+
+	if (rsc == 0) {
+		rsc = ml_io_map(RSC_PHYS, 0x10000);
+	}
+	tcs = rsc + RSC_TCS(CAMERA_TCS);
 
 	if (rd(tcs + TCS_STATUS) == 0) {
 		say("camera: TCS %u of the sequencer is busy (control %#x): nothing sent\n", CAMERA_TCS, rd(tcs + TCS_CONTROL));
