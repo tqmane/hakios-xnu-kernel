@@ -2718,6 +2718,7 @@ smmu_down(void)
 #define BUS580_CCIF_VIOLATION   0x1a64
 #define BUS580_OVERFLOW_STATUS  0x1a68
 #define BUS580_IMG_SIZE_VIOL    0x1a70
+#define BUS580_TEST_BUS_CTRL    0x1adc
 #define BUS580_WM0_DONE         (1u << 4)
 #define WM0_580_CFG             0x1c00
 #define WM0_580_IMAGE_ADDR      0x1c04
@@ -2876,6 +2877,7 @@ ife_config(uint64_t address, uint32_t stride, __unused uint32_t frame_bytes, uin
 		blk_put(ife, "IFE", IFE580_AHB_CGC_OVD, 0, false);
 		blk_put(ife, "IFE", IFE580_NOC_CGC_OVD, 0, false);
 		blk_put(ife, "IFE", BUS580_CGC_OVD, 0x3ffffff, false);
+		blk_put(ife, "IFE", BUS580_TEST_BUS_CTRL, 0, false);
 		blk_put(ife, "IFE", BUS580_IRQ_CLEAR0, 0xffffffff, false);
 		blk_put(ife, "IFE", BUS580_IRQ_CLEAR1, 0xffffffff, false);
 		blk_put(ife, "IFE", BUS580_IRQ_GLOBAL_CLEAR, 1, false);
@@ -2883,21 +2885,23 @@ ife_config(uint64_t address, uint32_t stride, __unused uint32_t frame_bytes, uin
 		blk_put(ife, "IFE", BUS580_IRQ_MASK1, 0, false);
 		blk_put(ife, "IFE", IFE580_IRQ_MASK0, IFE580_BUS_TOP_IRQ, false);
 		blk_put(ife, "IFE", IFE580_IRQ_MASK1, IFE580_RDI0_SOF, false);
-		if (!blk_put(ife, "IFE", WM0_580_BURST_LIMIT, 0xf, true) ||
-		    !blk_put(ife, "IFE", WM0_580_IMAGE_CFG_0, 0xffff, true) ||
-		    !blk_put(ife, "IFE", WM0_580_IMAGE_CFG_2, stride, true) ||
-		    !blk_put(ife, "IFE", WM0_580_PACKER, 0, true) ||
-		    !blk_put(ife, "IFE", WM0_580_FRAMEDROP_PERIOD, 0, true) ||
-		    !blk_put(ife, "IFE", WM0_580_FRAMEDROP_PATTERN, 1, true) ||
-		    !blk_put(ife, "IFE", WM0_580_IRQ_SUB_PERIOD, 0, true) ||
-		    !blk_put(ife, "IFE", WM0_580_IRQ_SUB_PATTERN, 1, true) ||
-		    !blk_put(ife, "IFE", WM0_580_IMAGE_ADDR, (uint32_t)address, true) ||
-		    !blk_put(ife, "IFE", WM0_580_FRAME_INC, frame_inc, true) ||
-		    !blk_put(ife, "IFE", WM0_580_CFG, 0x10001, true)) {
-			return false;
-		}
+		blk_put(ife, "IFE", WM0_580_BURST_LIMIT, 0xf, false);
+		blk_put(ife, "IFE", WM0_580_IMAGE_CFG_0, 0xffff, false);
+		blk_put(ife, "IFE", WM0_580_IMAGE_CFG_2, stride, false);
+		blk_put(ife, "IFE", WM0_580_PACKER, 0, false);
+		blk_put(ife, "IFE", WM0_580_FRAMEDROP_PERIOD, 0, false);
+		blk_put(ife, "IFE", WM0_580_FRAMEDROP_PATTERN, 1, false);
+		blk_put(ife, "IFE", WM0_580_IRQ_SUB_PERIOD, 0, false);
+		blk_put(ife, "IFE", WM0_580_IRQ_SUB_PATTERN, 1, false);
+		blk_put(ife, "IFE", WM0_580_IMAGE_ADDR, (uint32_t)address, false);
+		blk_put(ife, "IFE", WM0_580_FRAME_INC, frame_inc, false);
+		blk_put(ife, "IFE", WM0_580_CFG, 0x10001, false);
 		ife_running = true;
-		return blk_put(ife, "IFE", IFE580_REG_UPDATE, 0x1, false);
+		blk_put(ife, "IFE", IFE580_REG_UPDATE, 0x1, false);
+		say("camera: IFE580 WM0: cfg=%#x addr=%#x inc=%#x cfg0=%#x cfg2=%#x burst=%#x\n",
+		    rd(ife + WM0_580_CFG), rd(ife + WM0_580_IMAGE_ADDR), rd(ife + WM0_580_FRAME_INC),
+		    rd(ife + WM0_580_IMAGE_CFG_0), rd(ife + WM0_580_IMAGE_CFG_2), rd(ife + WM0_580_BURST_LIMIT));
+		return true;
 	}
 	blk_put(ife, "IFE", IFE_IRQ_MASK0, 1u << 31, false);
 	blk_put(ife, "IFE", IFE_GLOBAL_RESET, 0x3f9f, false);
