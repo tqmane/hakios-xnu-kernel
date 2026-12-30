@@ -1844,13 +1844,7 @@ look_around(void)
 	show_rail("cx.lvl", &cx);
 	show_rail("mx.lvl", &mx);
 	if (camera_is_sm8350()) {
-		static vm_offset_t tbu_gdsc_page;
-
 		show_rail("mmcx.lvl", &mmcx);
-		if (tbu_gdsc_page == 0) {
-			tbu_gdsc_page = ml_io_map(GCC_PHYS + 0x7d000, 0x1000);
-		}
-		say("camera: GCC: mmnoc_mmu_tbu_hf0_gdsc (0x7d050) = %#x\n", rd(tbu_gdsc_page + 0x050));
 	}
 	show_smmu();
 	show_plls();
@@ -1905,7 +1899,6 @@ look_around(void)
  */
 static bool rails_voted;
 static uint32_t csiphy_rails_voted;
-static uint32_t csiphy_rail_at[2];
 
 /* The position of the first level at or above `level' in RPMh's list for that rail; -1: not there. */
 static int
@@ -1979,6 +1972,10 @@ rpmh_write(unsigned n, const uint32_t *addresses, const uint32_t *values)
 static bool
 rails(bool on)
 {
+	if (camera_is_sm8350()) {
+		say("camera: SM8350 shared rails (CX/MX/MMCX) kept as booted (display/Wi-Fi active)\n");
+		return true;
+	}
 	uint32_t addresses[3], values[3];
 	unsigned count = camera_is_sm8350() ? 3 : 2;
 	int cx = rail_position("cx.lvl", CX_LEVEL, &addresses[0]), mx = rail_position("mx.lvl", MX_LEVEL, &addresses[1]);
@@ -2030,58 +2027,38 @@ csiphy_rails(bool on)
 	};
 	bool ok = true;
 
-	if (!camera_is_sm8350()) {
+	if (!camera_is_sm8350() || !on) {
 		return true;
 	}
 	for (unsigned i = 0; i < 2; i++) {
-		unsigned idx = on ? i : 1u - i;
+		unsigned idx = i;
 		uint16_t levels[1];
 		unsigned count;
 		uint32_t base, addresses[3], values[3];
 		enum rpmh_sent sent;
 
-		if (!on && !(csiphy_rails_voted & (1u << idx))) {
-			continue;
+		if ((base = rpmh_resource(spec[idx].name, levels, 1, &count)) == 0) {
+			say("camera: RPMh has no %s (CSIPHY supply)\n", spec[idx].name);
+			ok = false;
+			break;
 		}
-		if (on) {
-			if ((base = rpmh_resource(spec[idx].name, levels, 1, &count)) == 0) {
-				say("camera: RPMh has no %s (CSIPHY supply)\n", spec[idx].name);
-				ok = false;
-				break;
-			}
-			addresses[0] = base + VRM_VOLTAGE;
-			values[0] = spec[idx].mv;
-			addresses[1] = base + VRM_MODE;
-			values[1] = VRM_MODE_HPM;
-			addresses[2] = base + VRM_ENABLE;
-			values[2] = 1;
-		} else {
-			base = csiphy_rail_at[idx];
-			addresses[0] = base + VRM_ENABLE;
-			addresses[1] = base + VRM_MODE;
-			addresses[2] = base + VRM_VOLTAGE;
-			values[0] = values[1] = values[2] = 0;
-		}
+		addresses[0] = base + VRM_VOLTAGE;
+		values[0] = spec[idx].mv;
+		addresses[1] = base + VRM_MODE;
+		values[1] = VRM_MODE_HPM;
+		addresses[2] = base + VRM_ENABLE;
+		values[2] = 1;
 		sent = rpmh_write(3, addresses, values);
-		if (on && sent != RPMH_NOT_SENT) {
+		if (sent != RPMH_NOT_SENT) {
 			csiphy_rails_voted |= 1u << idx;
-			csiphy_rail_at[idx] = base;
-		} else if (!on && sent == RPMH_DONE) {
-			csiphy_rails_voted &= ~(1u << idx);
 		}
-		say("camera: RPMh %s CSIPHY %s (%#x) %s%s\n",
+		say("camera: RPMh %s CSIPHY %s (%#x) on\n",
 		    sent == RPMH_DONE ? "took" : sent == RPMH_NOT_SENT ? "WAS NOT ASKED FOR" : "DID NOT SAY IT TOOK",
-		    spec[idx].name, base, on ? "on" : "given back",
-		    !on && (csiphy_rails_voted & (1u << idx)) ? ": to be asked again" : "");
+		    spec[idx].name, base);
 		if (sent != RPMH_DONE) {
 			ok = false;
-			if (on) {
-				break;
-			}
+			break;
 		}
-	}
-	if (on && !ok) {
-		(void)csiphy_rails(false);
 	}
 	return ok;
 }
@@ -2313,7 +2290,10 @@ clocks_up(void)
 	}
 	/* (a branch on already is left on at the end too) */
 	for (unsigned i = 0; i < sizeof(branches) / sizeof(branches[0]); i++) {
-		if (!hakios_cc_branch_on(&titan_clocks, branches[i].gcc ? &titan_gcc : &titan_camcc, branches[i].cbcr, branches[i].name)) {
+		bool check = !(camera_is_sm8350() && branches[i].gcc);
+
+		if (!hakios_cc_branch_on_checked(&titan_clocks, branches[i].gcc ? &titan_gcc : &titan_camcc,
+		    branches[i].cbcr, branches[i].name, check)) {
 			give_up("a clock that does not come on");
 			return false;
 		}
@@ -2321,10 +2301,11 @@ clocks_up(void)
 	if (camera_is_sm8350()) {
 		if (!hakios_cc_branch_on(&titan_clocks, &titan_camcc, CAMERA.ife_ahb_branch, "ife_lite_ahb") ||
 		    !hakios_cc_branch_on(&titan_clocks, &titan_camcc, CAMERA.ife_axi_branch, "ife_lite_axi") ||
-		    !hakios_cc_branch_on(&titan_clocks, &titan_camcc, 0xc12c, "core_ahb")) {
+		    !hakios_cc_branch_on_checked(&titan_clocks, &titan_camcc, 0xc12c, "core_ahb", false)) {
 			give_up("a clock that does not come on");
 			return false;
 		}
+		spin_us(10);
 		say("camera: the camera's clocks on (%u RCGs, %u branches)\n", (unsigned)(sizeof(rcgs) / sizeof(rcgs[0])),
 		    (unsigned)(sizeof(branches) / sizeof(branches[0])) + 3);
 		return true;
@@ -3058,8 +3039,13 @@ titan_up(void)
 	static vm_offset_t csiphys[HAKIOS_CAMERA_CLOCKS];
 
 	if (csid == 0) {
-		csid = ml_io_map(CSID_PHYS, 0x1000);
-		ife = ml_io_map(IFE_PHYS, 0x4000);
+		if (camera_is_sm8350()) {
+			ife = ml_io_map(IFE_PHYS, 0x4000);
+			csid = ife + (CSID_PHYS - IFE_PHYS);
+		} else {
+			csid = ml_io_map(CSID_PHYS, 0x1000);
+			ife = ml_io_map(IFE_PHYS, 0x4000);
+		}
 	}
 	if (csiphys[hw->csiphy] == 0) {
 		csiphys[hw->csiphy] = ml_io_map(CSIPHY_PHYS(hw->csiphy), 0x2000);
