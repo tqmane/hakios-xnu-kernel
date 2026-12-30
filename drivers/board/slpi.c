@@ -996,28 +996,48 @@ step_image(void)
 	dsp_memory = (volatile uint64_t *)ml_io_map_unmappable(SLPI_MEMORY, SLPI_MEMORY_SIZE, VM_WIMG_WCOMB);
 	snprintf(last_write, sizeof(last_write), "step %u wrote SLPI image at %#x", step, SLPI_MEMORY);
 	for (unsigned s = 0; s < image.segments; s++) {
-		volatile uint64_t *to = dsp_memory + image.segment[s].at / 8;
-
 		if ((image.segment[s].at | image.segment[s].memory_size) & 7) {
-			printf("slpi: %u: unaligned segment %u\n", step, s);
-			ml_io_unmap((vm_offset_t)dsp_memory, SLPI_MEMORY_SIZE);
-			return false;
-		}
-		for (uint32_t i = 0; i < image.segment[s].memory_size; i += 8) {
-			to[i / 8] = segment_word(s, i);
+			volatile uint8_t *to8 = (volatile uint8_t *)dsp_memory + image.segment[s].at;
+
+			for (uint32_t i = 0; i < image.segment[s].file_size; i++) {
+				to8[i] = image.segment[s].file[i];
+			}
+			for (uint32_t i = image.segment[s].file_size; i < image.segment[s].memory_size; i++) {
+				to8[i] = 0;
+			}
+		} else {
+			volatile uint64_t *to = dsp_memory + image.segment[s].at / 8;
+
+			for (uint32_t i = 0; i < image.segment[s].memory_size; i += 8) {
+				to[i / 8] = segment_word(s, i);
+			}
 		}
 		written += image.segment[s].file_size;
 		cleared += image.segment[s].memory_size - image.segment[s].file_size;
 	}
 	hakios_barrier();
 	for (unsigned s = 0; s < image.segments; s++) {
-		volatile uint64_t *from = dsp_memory + image.segment[s].at / 8;
+		if ((image.segment[s].at | image.segment[s].memory_size) & 7) {
+			volatile uint8_t *from8 = (volatile uint8_t *)dsp_memory + image.segment[s].at;
 
-		for (uint32_t i = 0; i < image.segment[s].memory_size; i += 8) {
-			wrong += from[i / 8] != segment_word(s, i);
+			for (uint32_t i = 0; i < image.segment[s].file_size; i++) {
+				wrong += from8[i] != image.segment[s].file[i];
+			}
+			for (uint32_t i = image.segment[s].file_size; i < image.segment[s].memory_size; i++) {
+				wrong += from8[i] != 0;
+			}
+		} else {
+			volatile uint64_t *from = dsp_memory + image.segment[s].at / 8;
+
+			for (uint32_t i = 0; i < image.segment[s].memory_size; i += 8) {
+				wrong += from[i / 8] != segment_word(s, i);
+			}
 		}
 	}
-	printf("slpi: %u: %u segments, %llu B written, %llu B cleared; %llu qwords differ\n",
+	if (wrong != 0) {
+		tell("slpi: %u: image readback mismatch: %llu entries differ\n", step, wrong);
+	}
+	tell("slpi: %u: loaded %u segments (%llu B written, %llu B cleared, %llu mismatch)\n",
 	    step, image.segments, written, cleared, wrong);
 	hakios_barrier();
 	ml_io_unmap((vm_offset_t)dsp_memory, SLPI_MEMORY_SIZE);
