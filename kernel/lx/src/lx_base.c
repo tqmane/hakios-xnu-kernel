@@ -919,7 +919,9 @@ linux_dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle
 	 * (as Linux gives it: a piece of a page or more starts on a page -- what the firmware is handed whole, the QMI target
 	 * memory's chunks, may need it -- and a smaller one on 64 bytes)
 	 */
-	at = size >= 4096 ? roundup2(pool.rings_used, 4096) : pool.rings_used;
+	uint32_t align = (lx_os_radio_model() == 1 && size >= (1u << 20)) ? (4u << 20) : (size >= 4096 ? 4096u : 1u);
+
+	at = align > 1u ? roundup2(pool.rings_used, align) : pool.rings_used;
 	if (pool.memory == NULL || at + size > pool.rings) {
 		lx_os_unlock();
 		printf("lx: no room for %zu more bytes of rings\n", size);

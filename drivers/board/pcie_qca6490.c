@@ -2229,6 +2229,16 @@ pcie_qrtr_send(struct hakios_qrtr_port *port, uint32_t node, uint32_t to, const 
 		tell("qrtr: tx #%u port=%u->%u:%u len=%zu qmi(type=%u txn=%u msg=%#x mlen=%u)\n",
 		    ++qrtr_tx_logged, port->number, node, to, length,
 		    q[0], txn, msg_id, msg_len);
+		if (msg_id == 0x36u && length <= 96u) {
+			char hex[256];
+			int hp = 0;
+
+			bzero(hex, sizeof(hex));
+			for (size_t i = 0; i < length && hp < (int)sizeof(hex) - 4; i++) {
+				hp += snprintf(hex + hp, sizeof(hex) - (size_t)hp, "%02x", q[i]);
+			}
+			tell("qrtr: tx 0x36 raw[%zu]: %s\n", length, hex);
+		}
 	}
 	return pcie_qrtr_out_packet(QRTR_DATA, port->number, node, to, data, (uint32_t)length);
 }
@@ -2743,9 +2753,11 @@ step10_ath11k(void)
 	{
 		vm_offset_t bhi = bar0_base + mhi_bhioff;
 
-		tell("step 10: post-lx EE=%#x MHISTATUS=%#x MHICTRL=%#x ERR=%#x ch20(posted=%u done=%u)\n",
+		tell("step 10: post-lx EE=%#x MHISTATUS=%#x MHICTRL=%#x ERR=%#x DBG1=%#x DBG2=%#x DBG3=%#x pool0_pa=%#llx ch20(posted=%u done=%u)\n",
 		    rd(bhi + BHI_EXECENV), rd(bar0_base + MHI_MHISTATUS), rd(bar0_base + MHI_MHICTRL),
-		    rd(bhi + BHI_ERRCODE), ch20_tx_posted, __sync_fetch_and_add(&ch20_tx_done, 0u));
+		    rd(bhi + BHI_ERRCODE), rd(bhi + BHI_ERRDBG1), rd(bhi + BHI_ERRDBG2), rd(bhi + BHI_ERRDBG3),
+		    pool_chunks[0] ? (unsigned long long)kvtophys(pool_chunks[0]) : 0ull,
+		    ch20_tx_posted, __sync_fetch_and_add(&ch20_tx_done, 0u));
 	}
 	smmu_check_fault("step10");
 	tell("step 10: hakios_lx_start() returned %d\n", err);

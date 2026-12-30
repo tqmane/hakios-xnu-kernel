@@ -444,6 +444,8 @@ struct pci_host_cap_req {
 	struct qmi_wlanfw_host_cap_req_msg_v01 base;
 	u8 ddr_range_valid;
 	struct pci_ddr_range ddr_range[3];
+	u8 host_build_type_valid;
+	s32 host_build_type;
 };
 
 static const struct qmi_elem_info pci_ddr_range_ei[] = {
@@ -705,6 +707,22 @@ static const struct qmi_elem_info pci_host_cap_req_ei[] = {
 		.ei_array	= pci_ddr_range_ei,
 	},
 	{
+		.data_type	= QMI_OPT_FLAG,
+		.elem_len	= 1,
+		.elem_size	= sizeof(u8),
+		.array_type	= NO_ARRAY,
+		.tlv_type	= 0x20,
+		.offset		= offsetof(struct pci_host_cap_req, host_build_type_valid),
+	},
+	{
+		.data_type	= QMI_SIGNED_4_BYTE_ENUM,
+		.elem_len	= 1,
+		.elem_size	= sizeof(s32),
+		.array_type	= NO_ARRAY,
+		.tlv_type	= 0x20,
+		.offset		= offsetof(struct pci_host_cap_req, host_build_type),
+	},
+	{
 		.data_type	= QMI_EOTI,
 		.array_type	= NO_ARRAY,
 		.tlv_type	= QMI_COMMON_TLV_TYPE,
@@ -724,22 +742,45 @@ lx_qmi_send_request(struct qmi_handle *qmi, struct sockaddr_qrtr *sq, struct qmi
 			cap.base.nm_modem_valid = 0;
 			cap.base.nm_modem = 0;
 		}
-		cap.ddr_range_valid = 1;
-		cap.ddr_range[0].start = 0xa0000000ull;
-		cap.ddr_range[0].size = 0x10010000ull;
-		lx_tell("lx: pci host_cap: nm_modem_valid=%u ddr_range[0]=%#llx+%#llx\n",
+		if (lx_os_option("wifi_pcie_cal")) {
+			cap.base.cal_done_valid = 1;
+			cap.base.cal_done = 1;
+		}
+		if (!lx_os_option("wifi_pcie_no_ddr")) {
+			cap.ddr_range_valid = 1;
+			cap.ddr_range[0].start = 0xa0000000ull;
+			cap.ddr_range[0].size = 0x10010000ull;
+		}
+		if (!lx_os_option("wifi_pcie_nohbt")) {
+			cap.host_build_type_valid = 1;
+			cap.host_build_type = 0;
+		}
+		lx_tell("lx: pci host_cap: nm=%u cal=%u/%u ddr=%u(%#llx+%#llx) hbt=%u/%d m3c=%u/%u\n",
 		    cap.base.nm_modem_valid,
+		    cap.base.cal_done_valid, cap.base.cal_done,
+		    cap.ddr_range_valid,
 		    (unsigned long long)cap.ddr_range[0].start,
-		    (unsigned long long)cap.ddr_range[0].size);
-		return (qmi_send_request(qmi, sq, txn, msg_id, largest + 64, pci_host_cap_req_ei, &cap));
+		    (unsigned long long)cap.ddr_range[0].size,
+		    cap.host_build_type_valid, cap.host_build_type,
+		    cap.base.m3_cache_support_valid, cap.base.m3_cache_support);
+		return (qmi_send_request(qmi, sq, txn, msg_id, largest + 80, pci_host_cap_req_ei, &cap));
 	}
 	if (bus.is_pci && msg_id == QMI_WLANFW_RESPOND_MEM_REQ_V01) {
 		const struct qmi_wlanfw_respond_mem_req_msg_v01 *r = structure;
+		static bool delayed_once;
 
 		for (u32 i = 0; i < r->mem_seg_len && i < ATH11K_QMI_WLANFW_MAX_NUM_MEM_SEG_V01; i++) {
 			lx_tell("lx: pci respond_mem[%u/%u]: addr=%#llx size=%u type=%u restore=%u\n",
 			    i, r->mem_seg_len, (unsigned long long)r->mem_seg[i].addr,
 			    r->mem_seg[i].size, r->mem_seg[i].type, r->mem_seg[i].restore);
+		}
+		if (lx_os_option("wifi_pcie_delay_mem") && !delayed_once && r->mem_seg_len > 0) {
+			static struct qmi_wlanfw_respond_mem_req_msg_v01 empty;
+
+			delayed_once = true;
+			memset(&empty, 0, sizeof(empty));
+			lx_tell("lx: pci respond_mem: forcing delayed empty req (wifi_pcie_delay_mem=1)\n");
+			return (qmi_send_request(qmi, sq, txn, msg_id, largest, ei, &empty));
 		}
 	}
 	if (msg_id == QMI_WLANFW_WLAN_MODE_REQ_V01) {
