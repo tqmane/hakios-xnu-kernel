@@ -1844,7 +1844,13 @@ look_around(void)
 	show_rail("cx.lvl", &cx);
 	show_rail("mx.lvl", &mx);
 	if (camera_is_sm8350()) {
+		static vm_offset_t tbu_gdsc_page;
+
 		show_rail("mmcx.lvl", &mmcx);
+		if (tbu_gdsc_page == 0) {
+			tbu_gdsc_page = ml_io_map(GCC_PHYS + 0x7d000, 0x1000);
+		}
+		say("camera: GCC: mmnoc_mmu_tbu_hf0_gdsc (0x7d050) = %#x\n", rd(tbu_gdsc_page + 0x050));
 	}
 	show_smmu();
 	show_plls();
@@ -1886,6 +1892,11 @@ look_around(void)
 #define CAMERA_TCS              1                       /* the second TCS for requests made at once (the audio DSP's driver takes the first) */
 #define CX_LEVEL                128                     /* SVS */
 #define MX_LEVEL                192                     /* SVS_L1 */
+#define MMCX_LEVEL              128                     /* SVS (SM8350 camcc vdd_mm) */
+#define VRM_VOLTAGE             0x0                     /* an RPMh VRM resource's registers (rpmh-regulator.c) */
+#define VRM_ENABLE              0x4
+#define VRM_MODE                0x8
+#define VRM_MODE_HPM            7                       /* a PMIC5 LDO's high power mode */
 
 /*
  * What became of a request to RPMh (rpmh_write()). One that was triggered but not answered may well be in force
@@ -1893,6 +1904,8 @@ look_around(void)
  * that was answered.
  */
 static bool rails_voted;
+static uint32_t csiphy_rails_voted;
+static uint32_t csiphy_rail_at[2];
 
 /* The position of the first level at or above `level' in RPMh's list for that rail; -1: not there. */
 static int
@@ -1966,28 +1979,111 @@ rpmh_write(unsigned n, const uint32_t *addresses, const uint32_t *values)
 static bool
 rails(bool on)
 {
-	uint32_t addresses[2], values[2];
+	uint32_t addresses[3], values[3];
+	unsigned count = camera_is_sm8350() ? 3 : 2;
 	int cx = rail_position("cx.lvl", CX_LEVEL, &addresses[0]), mx = rail_position("mx.lvl", MX_LEVEL, &addresses[1]);
+	int mmcx = camera_is_sm8350() ? rail_position("mmcx.lvl", MMCX_LEVEL, &addresses[2]) : 0;
 	enum rpmh_sent sent;
 	bool done;
 
-	if (cx < 0 || mx < 0) {
-		say("camera: RPMh has no position for CX %u or MX %u\n", CX_LEVEL, MX_LEVEL);
+	if (cx < 0 || mx < 0 || (camera_is_sm8350() && mmcx < 0)) {
+		say("camera: RPMh has no position for CX %u, MX %u%s\n", CX_LEVEL, MX_LEVEL,
+		    camera_is_sm8350() ? ", or MMCX 128" : "");
 		return false;
 	}
 	values[0] = on ? (uint32_t)cx : 0;
 	values[1] = on ? (uint32_t)mx : 0;
-	sent = rpmh_write(2, addresses, values);
+	if (count == 3) {
+		values[2] = on ? (uint32_t)mmcx : 0;
+	}
+	sent = rpmh_write(count, addresses, values);
 	done = sent == RPMH_DONE;
 	if (on && sent != RPMH_NOT_SENT) {
 		rails_voted = true;
 	} else if (!on && done) {
 		rails_voted = false;
 	}
-	say("camera: RPMh %s CX (%#x) position %u and MX (%#x) position %u%s\n", done ? "took" : sent == RPMH_NOT_SENT ? "WAS NOT ASKED FOR" :
-	    "DID NOT SAY IT TOOK", addresses[0], values[0], addresses[1], values[1], on ? "" : rails_voted ? " (given back: to be asked again)" :
-	    " (given back)");
+	if (count == 3) {
+		say("camera: RPMh %s CX (%#x) position %u, MX (%#x) position %u, MMCX (%#x) position %u%s\n",
+		    done ? "took" : sent == RPMH_NOT_SENT ? "WAS NOT ASKED FOR" : "DID NOT SAY IT TOOK",
+		    addresses[0], values[0], addresses[1], values[1], addresses[2], values[2],
+		    on ? "" : rails_voted ? " (given back: to be asked again)" : " (given back)");
+	} else {
+		say("camera: RPMh %s CX (%#x) position %u and MX (%#x) position %u%s\n",
+		    done ? "took" : sent == RPMH_NOT_SENT ? "WAS NOT ASKED FOR" : "DID NOT SAY IT TOOK",
+		    addresses[0], values[0], addresses[1], values[1],
+		    on ? "" : rails_voted ? " (given back: to be asked again)" : " (given back)");
+	}
 	return done;
+}
+
+/* SM8350 CSIPHY analog rails: csi-vdd-0p9 (ldob5 880 mV) and csi-vdd-1p2 (ldob6 1200 mV). */
+static bool
+csiphy_rails(bool on)
+{
+	static const struct {
+		const char *    name;
+		uint32_t        mv;
+	} spec[2] = {
+		{ "ldob5", 880 },
+		{ "ldob6", 1200 },
+	};
+	bool ok = true;
+
+	if (!camera_is_sm8350()) {
+		return true;
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		unsigned idx = on ? i : 1u - i;
+		uint16_t levels[1];
+		unsigned count;
+		uint32_t base, addresses[3], values[3];
+		enum rpmh_sent sent;
+
+		if (!on && !(csiphy_rails_voted & (1u << idx))) {
+			continue;
+		}
+		if (on) {
+			if ((base = rpmh_resource(spec[idx].name, levels, 1, &count)) == 0) {
+				say("camera: RPMh has no %s (CSIPHY supply)\n", spec[idx].name);
+				ok = false;
+				break;
+			}
+			addresses[0] = base + VRM_VOLTAGE;
+			values[0] = spec[idx].mv;
+			addresses[1] = base + VRM_MODE;
+			values[1] = VRM_MODE_HPM;
+			addresses[2] = base + VRM_ENABLE;
+			values[2] = 1;
+		} else {
+			base = csiphy_rail_at[idx];
+			addresses[0] = base + VRM_ENABLE;
+			addresses[1] = base + VRM_MODE;
+			addresses[2] = base + VRM_VOLTAGE;
+			values[0] = values[1] = values[2] = 0;
+		}
+		sent = rpmh_write(3, addresses, values);
+		if (on && sent != RPMH_NOT_SENT) {
+			csiphy_rails_voted |= 1u << idx;
+			csiphy_rail_at[idx] = base;
+		} else if (!on && sent == RPMH_DONE) {
+			csiphy_rails_voted &= ~(1u << idx);
+		}
+		say("camera: RPMh %s CSIPHY %s (%#x) %s%s\n",
+		    sent == RPMH_DONE ? "took" : sent == RPMH_NOT_SENT ? "WAS NOT ASKED FOR" : "DID NOT SAY IT TOOK",
+		    spec[idx].name, base, on ? "on" : "given back",
+		    !on && (csiphy_rails_voted & (1u << idx)) ? ": to be asked again" : "");
+		if (sent != RPMH_DONE) {
+			ok = false;
+			if (on) {
+				break;
+			}
+		}
+	}
+	if (on && !ok) {
+		(void)csiphy_rails(false);
+	}
+	return ok;
 }
 
 /* camcc's PLL0 (Lucid; where it is: the SoC file's camera { } pll0): the registers of clk-alpha-pll.c's Lucid layout */
@@ -2001,6 +2097,7 @@ rails(bool on)
 #define PLL_CONFIG_CTL          0x18
 #define PLL_CONFIG_CTL_U        0x1c
 #define PLL_CONFIG_CTL_U1       0x20
+#define PLL_TEST_CTL_U1         0x2c
 #define PLL_OPMODE              0x38            /* 0 standby, 1 run */
 #define PLL_ALPHA_VAL           0x40
 
@@ -2056,6 +2153,9 @@ pll0_up(void)
 		if (!camcc_any(PLL0 + config[i], CAMERA.pll0_config[i], ~0u)) {
 			return false;
 		}
+	}
+	if (camera_is_sm8350() && !camcc_any(PLL0 + PLL_TEST_CTL_U1, 0x01800000, ~0u)) {
+		return false;
 	}
 	pll_on = true;
 	/* clk_lucid_pll_configure(): update bypass, outputs off, standby, out of reset */
@@ -2121,6 +2221,15 @@ static struct rcg rcgs[] = {                    /* (where each is: the SoC file'
 static bool
 rcg_plan(void)
 {
+	if (camera_is_sm8350()) {
+		/* Lahaina camcc-lahaina.c freq_tbl: PLL0 even 600 MHz, odd 400 MHz */
+		rcgs[0].khz = 80000;  rcgs[0].odd = false; /* slow_ahb: 600 / 7.5 */
+		rcgs[1].khz = 300000; rcgs[1].odd = false; /* camnoc_axi: 600 / 2 */
+		rcgs[2].khz = 400000; rcgs[2].odd = true;  /* cphy_rx: 400 / 1 */
+		rcgs[3].khz = 300000; rcgs[3].odd = false; /* csiNphytimer: 600 / 2 */
+		rcgs[4].khz = 400000; rcgs[4].odd = true;  /* ife_lite_0_csid: 400 / 1 */
+		rcgs[5].khz = 400000; rcgs[5].odd = true;  /* ife_lite_0: 400 / 1 */
+	}
 	for (unsigned i = 0; i < sizeof(rcgs) / sizeof(rcgs[0]); i++) {
 		struct rcg *r = &rcgs[i];
 		uint32_t parent = pll0_output_khz(r->odd), halves = 2 * parent / r->khz;
@@ -2208,6 +2317,17 @@ clocks_up(void)
 			give_up("a clock that does not come on");
 			return false;
 		}
+	}
+	if (camera_is_sm8350()) {
+		if (!hakios_cc_branch_on(&titan_clocks, &titan_camcc, CAMERA.ife_ahb_branch, "ife_lite_ahb") ||
+		    !hakios_cc_branch_on(&titan_clocks, &titan_camcc, CAMERA.ife_axi_branch, "ife_lite_axi") ||
+		    !hakios_cc_branch_on(&titan_clocks, &titan_camcc, 0xc12c, "core_ahb")) {
+			give_up("a clock that does not come on");
+			return false;
+		}
+		say("camera: the camera's clocks on (%u RCGs, %u branches)\n", (unsigned)(sizeof(rcgs) / sizeof(rcgs[0])),
+		    (unsigned)(sizeof(branches) / sizeof(branches[0])) + 3);
+		return true;
 	}
 	say("camera: the camera's clocks on (%u RCGs, %u branches)\n", (unsigned)(sizeof(rcgs) / sizeof(rcgs[0])),
 	    (unsigned)(sizeof(branches) / sizeof(branches[0])));
@@ -2576,6 +2696,50 @@ smmu_down(void)
 #define WM0_FRAME_INC           0x2258
 #define WM0_BURST_LIMIT         0x225c
 
+/* SM8350 Titan 580: vfe-lite580 (cam_vfe_lite48x.h, cam_vfe_bus_ver3.h) */
+#define IFE580_GLOBAL_RESET     0x000c
+#define IFE580_CORE_CGC_OVD_0   0x0010
+#define IFE580_AHB_CGC_OVD      0x0014
+#define IFE580_NOC_CGC_OVD      0x0018
+#define IFE580_REG_UPDATE       0x0020
+#define IFE580_IRQ_GLOBAL_CLEAR 0x0024
+#define IFE580_IRQ_MASK0        0x0028
+#define IFE580_IRQ_MASK1        0x002c
+#define IFE580_IRQ_CLEAR0       0x0034
+#define IFE580_IRQ_CLEAR1       0x0038
+#define IFE580_IRQ_CLEAR2       0x003c
+#define IFE580_IRQ_STATUS0      0x0040
+#define IFE580_IRQ_STATUS1      0x0044
+#define IFE580_IRQ_STATUS2      0x0048
+#define IFE580_RESET_DONE       0x00020000u
+#define IFE580_BUS_TOP_IRQ      (1u << 4)
+#define IFE580_RDI0_SOF         0x1u
+#define BUS580_HW_VERSION       0x1a00
+#define BUS580_CGC_OVD          0x1a08
+#define BUS580_IRQ_MASK0        0x1a18
+#define BUS580_IRQ_MASK1        0x1a1c
+#define BUS580_IRQ_CLEAR0       0x1a20
+#define BUS580_IRQ_CLEAR1       0x1a24
+#define BUS580_IRQ_STATUS0      0x1a28
+#define BUS580_IRQ_STATUS1      0x1a2c
+#define BUS580_IRQ_GLOBAL_CLEAR 0x1a30
+#define BUS580_CCIF_VIOLATION   0x1a64
+#define BUS580_OVERFLOW_STATUS  0x1a68
+#define BUS580_IMG_SIZE_VIOL    0x1a70
+#define BUS580_WM0_DONE         (1u << 4)
+#define WM0_580_CFG             0x1c00
+#define WM0_580_IMAGE_ADDR      0x1c04
+#define WM0_580_FRAME_INC       0x1c08
+#define WM0_580_IMAGE_CFG_0     0x1c0c
+#define WM0_580_IMAGE_CFG_2     0x1c14
+#define WM0_580_PACKER          0x1c18
+#define WM0_580_IRQ_SUB_PERIOD  0x1c30
+#define WM0_580_IRQ_SUB_PATTERN 0x1c34
+#define WM0_580_FRAMEDROP_PERIOD 0x1c38
+#define WM0_580_FRAMEDROP_PATTERN 0x1c3c
+#define WM0_580_BURST_LIMIT     0x1c64
+#define WM0_580_ADDR_STATUS_0   0x1c68
+
 static vm_offset_t csid, ife, csiphy;
 static bool csid_running, ife_running, tpg_running;
 
@@ -2655,7 +2819,7 @@ csid_config(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc, uint32_t wi
 	uint32_t cfg0 = vc << 22 | RAW10_DT << 16 | 0u << 27 | 0xfu << 12 | 0u << 10 | 1u << 2 | 3u;
 
 	if (!blk_put(csid, "CSID", CSID_CSI2_RX_CFG0, (lanes - 1) | lane_cfg << 4 | (uint32_t)cphy << 24 |
-	    (uint32_t)(phy < 0 ? 0 : phy & 3) << 20,
+	    (uint32_t)(phy < 0 ? 0 : phy & (camera_is_sm8350() ? 7u : 3u)) << 20,
 	    true) || !blk_put(csid, "CSID", CSID_CSI2_RX_CFG1, 1u << 6 | 1u, true)) {
 		return false;
 	}
@@ -2701,8 +2865,48 @@ tpg_start(void)
 
 /* cam_vfe_top_reset(), cam_vfe_bus_init_hw(), cam_vfe_bus_start_wm() and update_wm() for RDI 0 in frame mode. */
 static bool
-ife_config(uint64_t address, uint32_t frame_bytes, uint32_t frame_inc)
+ife_config(uint64_t address, uint32_t stride, __unused uint32_t frame_bytes, uint32_t frame_inc)
 {
+	if (camera_is_sm8350()) {
+		blk_put(ife, "IFE", IFE580_IRQ_MASK0, IFE580_RESET_DONE, false);
+		blk_put(ife, "IFE", IFE580_GLOBAL_RESET, 0x2, false);
+		if (!wait_reg(ife, IFE580_IRQ_STATUS0, IFE580_RESET_DONE, IFE580_RESET_DONE, 100000)) {
+			say("camera: the IFE-lite 580 does not reset (irq %#x)\n", rd(ife + IFE580_IRQ_STATUS0));
+			give_up("an IFE that does not reset");
+			return false;
+		}
+		blk_put(ife, "IFE", IFE580_IRQ_CLEAR0, 0xffffffff, false);
+		blk_put(ife, "IFE", IFE580_IRQ_CLEAR1, 0xffffffff, false);
+		blk_put(ife, "IFE", IFE580_IRQ_CLEAR2, 0xffffffff, false);
+		blk_put(ife, "IFE", IFE580_IRQ_GLOBAL_CLEAR, 1, false);
+		say("camera: IFE-lite 0 reset (version %#x, bus %#x)\n", rd(ife + IFE_HW_VERSION), rd(ife + BUS580_HW_VERSION));
+		blk_put(ife, "IFE", IFE580_CORE_CGC_OVD_0, 0, false);
+		blk_put(ife, "IFE", IFE580_AHB_CGC_OVD, 0, false);
+		blk_put(ife, "IFE", IFE580_NOC_CGC_OVD, 0, false);
+		blk_put(ife, "IFE", BUS580_CGC_OVD, 0x3ffffff, false);
+		blk_put(ife, "IFE", BUS580_IRQ_CLEAR0, 0xffffffff, false);
+		blk_put(ife, "IFE", BUS580_IRQ_CLEAR1, 0xffffffff, false);
+		blk_put(ife, "IFE", BUS580_IRQ_GLOBAL_CLEAR, 1, false);
+		blk_put(ife, "IFE", BUS580_IRQ_MASK0, BUS580_WM0_DONE, false);
+		blk_put(ife, "IFE", BUS580_IRQ_MASK1, 0, false);
+		blk_put(ife, "IFE", IFE580_IRQ_MASK0, IFE580_BUS_TOP_IRQ, false);
+		blk_put(ife, "IFE", IFE580_IRQ_MASK1, IFE580_RDI0_SOF, false);
+		if (!blk_put(ife, "IFE", WM0_580_BURST_LIMIT, 0xf, true) ||
+		    !blk_put(ife, "IFE", WM0_580_IMAGE_CFG_0, 0xffff, true) ||
+		    !blk_put(ife, "IFE", WM0_580_IMAGE_CFG_2, stride, true) ||
+		    !blk_put(ife, "IFE", WM0_580_PACKER, 0, true) ||
+		    !blk_put(ife, "IFE", WM0_580_FRAMEDROP_PERIOD, 0, true) ||
+		    !blk_put(ife, "IFE", WM0_580_FRAMEDROP_PATTERN, 1, true) ||
+		    !blk_put(ife, "IFE", WM0_580_IRQ_SUB_PERIOD, 0, true) ||
+		    !blk_put(ife, "IFE", WM0_580_IRQ_SUB_PATTERN, 1, true) ||
+		    !blk_put(ife, "IFE", WM0_580_IMAGE_ADDR, (uint32_t)address, true) ||
+		    !blk_put(ife, "IFE", WM0_580_FRAME_INC, frame_inc, true) ||
+		    !blk_put(ife, "IFE", WM0_580_CFG, 0x10001, true)) {
+			return false;
+		}
+		ife_running = true;
+		return blk_put(ife, "IFE", IFE580_REG_UPDATE, 0x1, false);
+	}
 	blk_put(ife, "IFE", IFE_IRQ_MASK0, 1u << 31, false);
 	blk_put(ife, "IFE", IFE_GLOBAL_RESET, 0x3f9f, false);
 	if (!wait_reg(ife, IFE_IRQ_STATUS0, 1u << 31, 1u << 31, 100000)) {
@@ -2730,9 +2934,86 @@ ife_config(uint64_t address, uint32_t frame_bytes, uint32_t frame_inc)
 	return blk_put(ife, "IFE", IFE_REG_UPDATE, 0x2, false);
 }
 
+static bool
+ife_wm0_done(void)
+{
+	return camera_is_sm8350() ? (rd(ife + BUS580_IRQ_STATUS0) & BUS580_WM0_DONE) != 0 :
+	       (rd(ife + BUS_IRQ_STATUS1) & 1u) != 0;
+}
+
+static void
+ife_wm0_clear(void)
+{
+	if (camera_is_sm8350()) {
+		blk_put(ife, "IFE", BUS580_IRQ_CLEAR0, BUS580_WM0_DONE, false);
+		blk_put(ife, "IFE", BUS580_IRQ_GLOBAL_CLEAR, 1, false);
+	} else {
+		blk_put(ife, "IFE", BUS_IRQ_CLEAR1, 1, false);
+		blk_put(ife, "IFE", BUS_IRQ_GLOBAL_CLEAR, 1, false);
+	}
+}
+
+static void
+ife_wm0_set_addr(uint32_t addr)
+{
+	if (camera_is_sm8350()) {
+		blk_put(ife, "IFE", WM0_580_IMAGE_ADDR, addr, false);
+		blk_put(ife, "IFE", IFE580_REG_UPDATE, 0x1, false);
+	} else {
+		blk_put(ife, "IFE", WM0_IMAGE_ADDR, addr, false);
+		blk_put(ife, "IFE", IFE_REG_UPDATE, 0x2, false);
+	}
+}
+
+static bool
+ife_rdi0_sof(void)
+{
+	return camera_is_sm8350() ? (rd(ife + IFE580_IRQ_STATUS1) & IFE580_RDI0_SOF) != 0 :
+	       (rd(ife + IFE_IRQ_STATUS0) & (1u << 27)) != 0;
+}
+
+static void
+ife_rdi0_sof_clear(void)
+{
+	if (camera_is_sm8350()) {
+		blk_put(ife, "IFE", IFE580_IRQ_CLEAR1, IFE580_RDI0_SOF, false);
+		blk_put(ife, "IFE", IFE580_IRQ_GLOBAL_CLEAR, 1, false);
+	} else {
+		blk_put(ife, "IFE", IFE_IRQ_CLEAR0, 1u << 27, false);
+		blk_put(ife, "IFE", IFE_IRQ_GLOBAL_CLEAR, 1, false);
+	}
+}
+
+static void
+ife_irq_clear_all(void)
+{
+	if (camera_is_sm8350()) {
+		blk_put(ife, "IFE", IFE580_IRQ_CLEAR0, 0xffffffff, false);
+		blk_put(ife, "IFE", IFE580_IRQ_CLEAR1, 0xffffffff, false);
+		blk_put(ife, "IFE", IFE580_IRQ_CLEAR2, 0xffffffff, false);
+		blk_put(ife, "IFE", IFE580_IRQ_GLOBAL_CLEAR, 1, false);
+	} else {
+		blk_put(ife, "IFE", IFE_IRQ_CLEAR0, 0xffffffff, false);
+		blk_put(ife, "IFE", IFE_IRQ_GLOBAL_CLEAR, 1, false);
+	}
+}
+
 static void
 show_paths(const char *when)
 {
+	if (camera_is_sm8350()) {
+		say("camera: %s: CSID rx irq %#x, packets %u, ecc %#x, crc %u; RDI0 irq %#x status %#x, bytes %u/%u; "
+		    "IFE irq %#x %#x %#x; bus irq %#x %#x, ovf %#x, ccif %#x, img %#x; WM0 addr %#x\n",
+		    when, rd(csid + CSID_CSI2_RX_IRQ_STATUS), rd(csid + CSID_CSI2_RX_PKTS),
+		    rd(csid + CSID_CSI2_RX_ECC), rd(csid + CSID_CSI2_RX_CRC),
+		    rd(csid + CSID_RDI0_IRQ_STATUS), rd(csid + CSID_RDI0_STATUS),
+		    rd(csid + CSID_RDI0_BYTES_PING), rd(csid + CSID_RDI0_BYTES_PONG),
+		    rd(ife + IFE580_IRQ_STATUS0), rd(ife + IFE580_IRQ_STATUS1), rd(ife + IFE580_IRQ_STATUS2),
+		    rd(ife + BUS580_IRQ_STATUS0), rd(ife + BUS580_IRQ_STATUS1),
+		    rd(ife + BUS580_OVERFLOW_STATUS), rd(ife + BUS580_CCIF_VIOLATION),
+		    rd(ife + BUS580_IMG_SIZE_VIOL), rd(ife + WM0_580_ADDR_STATUS_0));
+		return;
+	}
 	say("camera: %s: CSID rx irq %#x, packets %u, ecc %#x, crc %u; RDI0 irq %#x status %#x, bytes %u/%u; IFE irq %#x %#x, "
 	    "violation %#x; bus irq %#x %#x %#x, comp error %#x; WM0 status %#x %#x\n", when, rd(csid + CSID_CSI2_RX_IRQ_STATUS),
 	    rd(csid + CSID_CSI2_RX_PKTS), rd(csid + CSID_CSI2_RX_ECC), rd(csid + CSID_CSI2_RX_CRC), rd(csid + CSID_RDI0_IRQ_STATUS),
@@ -2757,8 +3038,13 @@ paths_down(void)
 		csid_running = false;
 	}
 	if (ife_running) {
-		wr(ife + WM0_CFG, 0);
-		wr(ife + IFE_REG_UPDATE, 0x2);
+		if (camera_is_sm8350()) {
+			wr(ife + WM0_580_CFG, 0);
+			wr(ife + IFE580_REG_UPDATE, 0x1);
+		} else {
+			wr(ife + WM0_CFG, 0);
+			wr(ife + IFE_REG_UPDATE, 0x2);
+		}
 		spin_us(1000);
 		ife_running = false;
 	}
@@ -2799,6 +3085,9 @@ titan_down(void)
 	if (rails_voted) {
 		(void)rails(false);     /* (still marked when RPMh did not say done: asked again next time, at the latest at the run's end) */
 	}
+	if (csiphy_rails_voted != 0) {
+		(void)csiphy_rails(false);
+	}
 }
 
 /* cam=3: a few frames of the CSID's test pattern through RDI 0 and IFE-lite 0 into memory. */
@@ -2809,7 +3098,8 @@ capture_tpg(void)
 	struct cam_header *h;
 
 	if (!frames_alloc(width, height, stride, 0) || !titan_up() || !smmu_up() || !csid_reset() ||
-	    !csid_config(-1, 4, 0x3210, TPG_VC, width, height, false) || !ife_config(FRAME_ADDRESSES + CAM_HEADER_BYTES, stride * height, stride * height)) {
+	    !csid_config(-1, 4, 0x3210, TPG_VC, width, height, false) ||
+	    !ife_config(FRAME_ADDRESSES + CAM_HEADER_BYTES, stride, stride * height, stride * height)) {
 		titan_down();
 		return;
 	}
@@ -2821,7 +3111,7 @@ capture_tpg(void)
 	h = (struct cam_header *)frames;
 	for (unsigned ms = 0; ms < 2000; ms += 100) {
 		wait_ms(100);
-		if (rd(ife + BUS_IRQ_STATUS1) & 1) {
+		if (ife_wm0_done()) {
 			h->frames = 1;
 			say("camera: write master 0 says its frame is done after %u ms\n", ms + 100);
 			break;
@@ -3009,6 +3299,97 @@ csiphy_cphy(unsigned settle, uint64_t bits_per_trio)
 	return true;
 }
 
+/* D-PHY: csiphy_2ph_v1_2_3_reg (SM8350), every lane position (data lane 0, clock lane, data lanes 1, 2, 3) */
+static bool
+csiphy_dphy_v123(unsigned settle)
+{
+	static const uint32_t bases[5] = { 0x000, 0x700, 0x200, 0x400, 0x600 };
+
+	for (unsigned l = 0; l < 5; l++) {
+		uint32_t b = bases[l];
+		bool clk_like = (l == 1 || l == 4);
+
+		if (!blk_put(csiphy, "CSIPHY", b + 0x30, 0x00, true) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x24, 0x00, true) ||
+		    (l == 1 && !blk_put(csiphy, "CSIPHY", b + 0x28, 0x04, true)) ||
+		    (l == 3 && !blk_put(csiphy, "CSIPHY", b + 0x28, 0x0a, true)) ||
+		    (l == 4 && !blk_put(csiphy, "CSIPHY", b + 0x28, 0x0e, true)) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x00, clk_like ? 0x80 : 0x91, true) ||
+		    (clk_like && !blk_put(csiphy, "CSIPHY", b + 0x0c, 0xff, true)) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x38, clk_like ? 0x1f : 0xfe, true) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x2c, 0x01, true) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x34, 0x0f, true) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x10, 0x52, true) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x1c, 0x0a, true) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x14, 0x60, true) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x3c, 0xb8, true) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x04, 0x0c, true) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x20, 0x00, true) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x08, settle & 0xff, true) ||
+		    !blk_put(csiphy, "CSIPHY", 0x800, 0x02, true)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* C-PHY: csiphy_3ph_v1_2_3_reg and data_rate_delta_table_1_2_3 (SM8350) */
+static bool
+csiphy_cphy_v123(unsigned settle, uint64_t bits_per_trio)
+{
+	static const uint32_t trios[3][2] = { { 0x100, 0x980 }, { 0x300, 0xa80 }, { 0x500, 0xb80 } };
+	uint32_t delta = bits_per_trio <= 5700000000ull ? 0x08 : 0x04;
+
+	for (unsigned t = 0; t < 3; t++) {
+		uint32_t b = trios[t][0], m = trios[t][1];
+
+		if (!blk_put(csiphy, "CSIPHY", m + 0x10, 0x08, true) ||
+		    !blk_put(csiphy, "CSIPHY", m + 0x14, 0x08, true) ||
+		    !blk_put(csiphy, "CSIPHY", m + 0x18, 0x1a, true) ||
+		    !blk_put(csiphy, "CSIPHY", m + 0x0c, 0xaf, true)) {
+			return false;
+		}
+		spin_us(100);
+		if (!blk_put(csiphy, "CSIPHY", b + 0x68, 0x80, true) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x6c, 0x25, true) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x5c, 0x46, true) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x04, 0x06, true) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x0c, settle & 0xff, true) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x08, (settle >> 8) & 0xff, true) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x14, 0x20, true) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x50, 0x00, true) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x88, 0x00, true) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x8c, 0x7f, true) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x90, 0x7f, true) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x18, 0x3e, true) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x1c, 0x41, true) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x20, 0x41, true) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x24, 0x7f, true) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x28, 0x00, true) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x2c, 0x00, true) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x44, 0xa2, true) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x60, 0x02, true) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0xcc, 0x41, true) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x64, 0x33, true) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0xdc, 0x50, true) ||
+		    !blk_put(csiphy, "CSIPHY", m + 0x04, 0x20, true) ||
+		    !blk_put(csiphy, "CSIPHY", m + 0x08, 0x05, true) ||
+		    !blk_put(csiphy, "CSIPHY", m + 0x00, 0x61, true) ||
+		    !blk_put(csiphy, "CSIPHY", m + 0x30, 0x01, true) ||
+		    !blk_put(csiphy, "CSIPHY", 0x800, 0x0e, true)) {
+			return false;
+		}
+	}
+	for (unsigned t = 0; t < 3; t++) {
+		if (!blk_put(csiphy, "CSIPHY", trios[t][1] + 0x34, delta, true)) {
+			return false;
+		}
+		spin_us(10);
+	}
+	say("camera: CSIPHY %u: v1.2.3 C-PHY delta %#x for %llu bit/s a trio\n", hw->csiphy, delta, bits_per_trio);
+	return true;
+}
+
 /* cam_csiphy_reset(), then the configuration for `lanes' lanes (trios) of the lane assignment, and the interrupt masks. */
 static bool
 csiphy_up(unsigned lanes, bool cphy, uint32_t lane_assign, unsigned settle, uint64_t bits_per_lane)
@@ -3026,15 +3407,27 @@ csiphy_up(unsigned lanes, bool cphy, uint32_t lane_assign, unsigned settle, uint
 		}
 		lane_enable |= cphy ? 1u << (2 * n + 1) : 1u << (2 * n) | 0x80u;
 	}
+	if (camera_is_sm8350() && !csiphy_rails(true)) {
+		give_up("RPMh did not take the CSIPHY rails");
+		return false;
+	}
 	wr(csiphy + 0x814, 0x00);
 	spin_us(5);
 	wr(csiphy + 0x818, 0x00);
 	wr(csiphy + 0x81c, 0x00);
 	wr(csiphy + 0x800, 0x01);
-	spin_us(1);
+	spin_us(camera_is_sm8350() ? 2 : 1);
 	wr(csiphy + 0x800, 0x00);
 	csiphy_running = true;
-	if (!csiphy_common(lane_enable, cphy) || !(cphy ? csiphy_cphy(settle, bits_per_lane) : csiphy_dphy(settle))) {
+	if (camera_is_sm8350()) {
+		if (!blk_put(csiphy, "CSIPHY", 0x814, cphy ? 0x2a : 0xd5, true) ||
+		    !blk_put(csiphy, "CSIPHY", 0x818, 0x01, true) ||
+		    !blk_put(csiphy, "CSIPHY", 0x81c, 0x5a, true) ||
+		    (!cphy && !blk_put(csiphy, "CSIPHY", 0x824, 0x72, true)) ||
+		    !(cphy ? csiphy_cphy_v123(settle, bits_per_lane) : csiphy_dphy_v123(settle))) {
+			return false;
+		}
+	} else if (!csiphy_common(lane_enable, cphy) || !(cphy ? csiphy_cphy(settle, bits_per_lane) : csiphy_dphy(settle))) {
 		return false;
 	}
 	for (unsigned i = 0; i < 11; i++) {
@@ -3064,6 +3457,9 @@ static void
 csiphy_down(void)
 {
 	if (!csiphy_running) {
+		if (camera_is_sm8350() && csiphy_rails_voted != 0) {
+			(void)csiphy_rails(false);
+		}
 		return;
 	}
 	wr(csiphy + 0x814, 0x00);
@@ -3071,9 +3467,12 @@ csiphy_down(void)
 	wr(csiphy + 0x818, 0x00);
 	wr(csiphy + 0x81c, 0x00);
 	wr(csiphy + 0x800, 0x01);
-	spin_us(1);
+	spin_us(camera_is_sm8350() ? 2 : 1);
 	wr(csiphy + 0x800, 0x00);
 	csiphy_running = false;
+	if (camera_is_sm8350()) {
+		(void)csiphy_rails(false);
+	}
 }
 
 /*
@@ -3118,10 +3517,7 @@ sensor_write(uint16_t address, uint16_t value, bool sixteen)
 #define AF_POSITION             0x03            /* and 0x04: ten bits */
 #define AF_MODE                 0x06
 #define AF_TIMING               0x07
-#define VRM_VOLTAGE             0x0             /* an RPMh VRM resource's registers (rpmh-regulator.c) */
-#define VRM_ENABLE              0x4
-#define VRM_MODE                0x8
-#define VRM_MODE_HPM            7               /* a PMIC5 LDO's high power mode */
+/* VRM_* defined above next to rpmh_write() */
 
 static bool vaf_voted;                  /* a vote of ours on the lens motor's supply was sent: to be given back */
 static uint32_t vaf_at;                 /* ... to that resource (the sensor's then: another may be chosen before it is given back) */
@@ -3384,7 +3780,7 @@ capture_sensor(void)
 	if (!power_up() || !healthy() || !read_chip_id() || !sensor_table("init") || !sensor_table(res) || !healthy() ||
 	    !titan_up() || !smmu_up() || !csid_reset() ||
 	    !csid_config((int)hw->csiphy, mode->lanes, ctab->lane_assign & ((1u << (4 * mode->lanes)) - 1), 0, width, height,
-	    mode->cphy != 0) || !ife_config(FRAME_ADDRESSES + CAM_HEADER_BYTES, stride * height, stride * height) ||
+	    mode->cphy != 0) || !ife_config(FRAME_ADDRESSES + CAM_HEADER_BYTES, stride, stride * height, stride * height) ||
 	    !csiphy_up(mode->lanes, mode->cphy != 0, ctab->lane_assign, settle, rate)) {
 		csiphy_down();
 		titan_down();
@@ -3417,19 +3813,17 @@ capture_sensor(void)
 		/* frames one after the other into the two places, the last of `wanted' kept (the first ones come before the exposure) */
 		for (unsigned ms = 0, done = 0; ms < 5000 && done < wanted; ms += 2) {
 			sensor_delay(2000);
-			if (!(rd(ife + BUS_IRQ_STATUS1) & 1)) {
+			if (!ife_wm0_done()) {
 				continue;
 			}
 			done++;
 			if (done <= 3 || done == wanted) {
 				say("camera: frame %u written, %u ms after the sensor was started\n", done, ms + 2);
 			}
-			blk_put(ife, "IFE", BUS_IRQ_CLEAR1, 1, false);
-			blk_put(ife, "IFE", BUS_IRQ_GLOBAL_CLEAR, 1, false);
+			ife_wm0_clear();
 			if (done < wanted) {
-				blk_put(ife, "IFE", WM0_IMAGE_ADDR, (uint32_t)(FRAME_ADDRESSES + CAM_HEADER_BYTES + (uint64_t)(done & 1) *
-				    stride * height), false);
-				blk_put(ife, "IFE", IFE_REG_UPDATE, 0x2, false);
+				ife_wm0_set_addr((uint32_t)(FRAME_ADDRESSES + CAM_HEADER_BYTES + (uint64_t)(done & 1) *
+				    stride * height));
 			}
 			h->frames = done < CAM_FRAMES ? done : CAM_FRAMES;
 			h->last = (done - 1) & 1;
@@ -3761,7 +4155,7 @@ darwin_start(void)
 		/* the CSID's colour bars in the mode's size, as cam=3 makes them: no sensor, no CSIPHY */
 		if (!titan_up() || !smmu_up() || !csid_reset() ||
 		    !csid_config(-1, 4, 0x3210, TPG_VC, darwin_mode->width, darwin_mode->height, false) ||
-		    !ife_config(FRAME_ADDRESSES, ring_frame_bytes, 0) || !tpg_start()) {
+		    !ife_config(FRAME_ADDRESSES, RAW10_STRIDE(darwin_mode->width), ring_frame_bytes, 0) || !tpg_start()) {
 			return false;
 		}
 		lck_mtx_lock(&darwin_lock);
@@ -3781,7 +4175,8 @@ darwin_start(void)
 	if (!power_up() || !healthy() || !read_chip_id() || !sensor_table("init") || !sensor_table(darwin_res()) || !healthy() ||
 	    !titan_up() || !smmu_up() || !csid_reset() ||
 	    !csid_config((int)hw->csiphy, darwin_mode->lanes, ctab->lane_assign & ((1u << (4 * darwin_mode->lanes)) - 1), 0, darwin_mode->width,
-	    darwin_mode->height, darwin_mode->cphy != 0) || !ife_config(FRAME_ADDRESSES, ring_frame_bytes, 0) ||
+	    darwin_mode->height, darwin_mode->cphy != 0) ||
+	    !ife_config(FRAME_ADDRESSES, RAW10_STRIDE(darwin_mode->width), ring_frame_bytes, 0) ||
 	    !csiphy_up(darwin_mode->lanes, darwin_mode->cphy != 0, ctab->lane_assign, darwin_mode->settle,
 	    (uint64_t)darwin_mode->pixel_clock * 10 / darwin_mode->lanes)) {
 		return false;
@@ -3839,21 +4234,20 @@ darwin_session(void)
 	darwin_started_mode = darwin_mode_n;
 	darwin_longest_lines = darwin_now.frame_lines;
 	last_frame = darwin_ms();
-	blk_put(ife, "IFE", IFE_IRQ_CLEAR0, 0xffffffff, false);
-	blk_put(ife, "IFE", IFE_IRQ_GLOBAL_CLEAR, 1, false);
+	ife_irq_clear_all();
 	lck_mtx_lock(&darwin_lock);
 	darwin_streaming = true;
 	darwin_last_read = darwin_ms();
 	lck_mtx_unlock(&darwin_lock);
 	while (!broken && darwin_open && darwin_switch_to == 0) {
-		uint32_t top, bus;
+		bool sof, wm_done;
 		uint64_t now;
 
 		wait_ms(1);
 		now = darwin_ms();
-		top = rd(ife + IFE_IRQ_STATUS0);
-		bus = rd(ife + BUS_IRQ_STATUS1);
-		if (!(top & RDI0_SOF) && !(bus & WM0_DONE)) {
+		sof = ife_rdi0_sof();
+		wm_done = ife_wm0_done();
+		if (!sof && !wm_done) {
 			/*
 			 * (no frame for 1.5 s, or for two frames' time where Darwin asked for frames that long: a frame length
 			 * any process may ask for is not to give the camera up for the rest of the run)
@@ -3869,12 +4263,14 @@ darwin_session(void)
 			}
 			continue;
 		}
-		blk_put(ife, "IFE", IFE_IRQ_CLEAR0, top & RDI0_SOF, false);
-		blk_put(ife, "IFE", IFE_IRQ_GLOBAL_CLEAR, 1, false);
-		blk_put(ife, "IFE", BUS_IRQ_CLEAR1, bus & WM0_DONE, false);
-		blk_put(ife, "IFE", BUS_IRQ_GLOBAL_CLEAR, 1, false);
+		if (sof) {
+			ife_rdi0_sof_clear();
+		}
+		if (wm_done) {
+			ife_wm0_clear();
+		}
 		lck_mtx_lock(&darwin_lock);
-		if (bus & WM0_DONE) {
+		if (wm_done) {
 			uint32_t ping = rd(csid + CSID_RDI0_BYTES_PING), pong = rd(csid + CSID_RDI0_BYTES_PONG);
 			uint32_t data = darwin_mode->width * 10 / 8 * darwin_mode->height;
 
@@ -3910,14 +4306,13 @@ darwin_session(void)
 			}
 			(void)place_written(writing, next);
 		}
-		if (top & RDI0_SOF) {
+		if (sof) {
 			place_started(&writing, &next);
 			if (next >= 0) {
-				blk_put(ife, "IFE", WM0_IMAGE_ADDR, (uint32_t)(FRAME_ADDRESSES + (uint64_t)next * ring_place_bytes), false);
-				blk_put(ife, "IFE", IFE_REG_UPDATE, 0x2, false);
+				ife_wm0_set_addr((uint32_t)(FRAME_ADDRESSES + (uint64_t)next * ring_place_bytes));
 			}
 		}
-		bool ask = (bus & WM0_DONE) && darwin_ask.pending, focus = (bus & WM0_DONE) && darwin_ask.focus_pending;
+		bool ask = wm_done && darwin_ask.pending, focus = wm_done && darwin_ask.focus_pending;
 		uint32_t lines = darwin_ask.lines, gain = darwin_ask.gain, frame_lines = darwin_ask.frame_lines, position = darwin_ask.focus;
 
 		darwin_ask.pending = darwin_ask.pending && !ask;
@@ -3926,7 +4321,7 @@ darwin_session(void)
 		if (focus) {
 			af_move(position);
 		}
-		if (bus & WM0_DONE) {
+		if (wm_done) {
 			wakeup(&darwin_frames_done);
 		}
 		if (ask && darwin_source != SOURCE_CSID_TPG) {
@@ -3942,7 +4337,7 @@ darwin_session(void)
 				darwin_longest_lines = MAX(darwin_longest_lines, frame_lines);
 			}
 		}
-		if ((bus & WM0_DONE) && darwin_frames_done % 30 == 0) {
+		if (wm_done && darwin_frames_done % 30 == 0) {
 			uint32_t fsr = rd(smmu_context + SMMU_CB_FSR);
 
 			if (!healthy()) {
@@ -4616,8 +5011,8 @@ camera_thread(__unused void *parameter, __unused wait_result_t result)
 	find_pins();
 	look();
 	look_around();
-	if (camera_is_sm8350() && level >= 3) {
-		say("camera: SM8350 Titan 580 cam=%u is not enabled yet (Phase 2B pending)\n", level);
+	if (camera_is_sm8350() && level >= 5) {
+		say("camera: SM8350 Titan 580 cam=%u is not enabled yet (Phase 5 pending)\n", level);
 		power_down();
 	} else if (level == 3) {
 		capture_tpg();
