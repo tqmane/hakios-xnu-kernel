@@ -160,8 +160,8 @@ static const struct chip {
 	{ "S5KHM2SD", "camera-s5khm2sd.tab", REGS_SMIA, 1, 2, true, 32, 0x800 },
 	{ "OV16A1Q", "camera-ov16a1q.tab", REGS_OV16, 3, 0, false, 0x100, 0xf80 },
 	{ "S5K4H7", "camera-s5k4h7.tab", REGS_SMIA, 1, 2, false, 32, 0x200 },
-	{ "IMX789", "camera-imx789.tab", REGS_SMIA, 3, 2, true, 0, 0x3f00 },
-	{ "IMX766", "camera-imx766.tab", REGS_SMIA, 3, 2, true, 0, 0x3f00 },
+	{ "IMX789", "camera-imx789.tab", REGS_SMIA, 3, 3, true, 0, 0x3f00 },
+	{ "IMX766", "camera-imx766.tab", REGS_SMIA, 3, 3, true, 0, 0x3f00 },
 	{ "OV08A10", "camera-ov08a10.tab", REGS_OV16, 3, 0, true, 0x100, 0x0f80 },
 	{ "IMX471", "camera-imx471.tab", REGS_SMIA, 3, 2, true, 0, 0x3c0 },
 };
@@ -240,12 +240,22 @@ sensors_from_board(void)
 }
 static unsigned hw_index;
 
+static uint32_t
+tlmm_cfg_write(unsigned pin, uint32_t cfg)
+{
+	if (rd(GPIO_CFG(pin)) & CFG_EGPIO_PRESENT) {
+		cfg |= CFG_EGPIO_ENABLE;
+	}
+	wr(GPIO_CFG(pin), cfg);
+	return cfg;
+}
+
 static void
 show_pin(unsigned pin, const char *what)
 {
 	uint32_t cfg = rd(GPIO_CFG(pin)), io = rd(GPIO_IO(pin));
 
-	say("camera: gpio%u (%s): function %u, pull %u, %u mA, %s, reads %u\n", pin, what, (cfg >> 2) & 15, cfg & 3,
+	say("camera: gpio%u (%s): cfg %#x, function %u, pull %u, %u mA, %s, reads %u\n", pin, what, cfg, (cfg >> 2) & 15, cfg & 3,
 	    (((cfg >> 6) & 7) + 1) * 2, (cfg & CFG_OUTPUT) ? (io & 2 ? "drives high" : "drives low") : "input", io & 1);
 }
 
@@ -267,7 +277,7 @@ static void
 reset_pin(bool high)
 {
 	wr(GPIO_IO(hw->reset), high ? 2 : 0);
-	wr(GPIO_CFG(hw->reset), CFG_OUTPUT | CFG_DRIVE_MA(2));         /* GPIO, no pull, 2 mA: Android's cam_sensor_active_* */
+	(void)tlmm_cfg_write(hw->reset, CFG_OUTPUT | CFG_DRIVE_MA(2));         /* GPIO, no pull, 2 mA: Android's cam_sensor_active_* */
 }
 
 /* ---- I2C by hand (as in board/haptic.c) ---------------------------------------------------------- */
@@ -996,7 +1006,7 @@ mclk_on(uint32_t khz)
 		give_up("a clock that does not come on");
 		return false;
 	}
-	wr(GPIO_CFG(hw->mclk_pin), CFG_FUNCTION(1) | CFG_DRIVE_MA(4));    /* cam_mclk, no pull, 4 mA: cam_macro_mclk_active, cam_wide_mclk_active */
+	(void)tlmm_cfg_write(hw->mclk_pin, CFG_FUNCTION(1) | CFG_DRIVE_MA(4));    /* cam_mclk, no pull, 4 mA: cam_macro_mclk_active, cam_wide_mclk_active */
 	say("camera: MCLK on at %u.%u MHz (RCG cfg %#x, branch %#x)\n", khz / 1000, khz % 1000 / 100, rd(camcc + MCLK_CFG_RCGR),
 	    rd(camcc + MCLK_CBCR));
 	return true;
@@ -1263,14 +1273,17 @@ supply_on(const struct hakios_camera_supply *s)
 		found_supply_cfg[which] = rd(GPIO_CFG(s->gpio));
 		found_supply_io[which] = rd(GPIO_IO(s->gpio));
 		supply_gpio_switched[which] = true;
+		uint32_t want_cfg = CFG_OUTPUT | CFG_DRIVE_MA(2) |
+		    ((found_supply_cfg[which] & CFG_EGPIO_PRESENT) ? CFG_EGPIO_ENABLE : 0);
 		wr(GPIO_IO(s->gpio), 2);
-		wr(GPIO_CFG(s->gpio), CFG_OUTPUT | CFG_DRIVE_MA(2));
-		if ((rd(GPIO_CFG(s->gpio)) & 0x3ff) != (CFG_OUTPUT | CFG_DRIVE_MA(2)) || !(rd(GPIO_IO(s->gpio)) & 2)) {
+		wr(GPIO_CFG(s->gpio), want_cfg);
+		if ((rd(GPIO_CFG(s->gpio)) & (0x3ffu | CFG_EGPIO_ENABLE)) != want_cfg || !(rd(GPIO_IO(s->gpio)) & 2)) {
 			give_up("a supply's pin that does not read back");
 			return false;
 		}
 		spin_us(s->ramp_us);
-		say("camera: gpio%u high: the fixed %u.%u V regulator on\n", s->gpio, s->mv / 1000, s->mv % 1000 / 100);
+		say("camera: gpio%u high%s: the fixed %u.%u V regulator on (cfg %#x)\n", s->gpio,
+		    (want_cfg & CFG_EGPIO_ENABLE) ? " (egpio)" : "", s->mv / 1000, s->mv % 1000 / 100, rd(GPIO_CFG(s->gpio)));
 		return true;
 	}
 	if (s->kind == HAKIOS_SUPPLY_PMIC_GPIO) {
@@ -1547,8 +1560,8 @@ pm8008_up(void)
 			    PGPIO_ID, cfg, io);
 			pmic_reset_tlmm_changed = true;
 			wr(GPIO_IO(PGPIO_ID), 2);
-			wr(GPIO_CFG(PGPIO_ID), CFG_OUTPUT | CFG_DRIVE_MA(2));
-			if ((rd(GPIO_CFG(PGPIO_ID)) & 0x3ff) != (CFG_OUTPUT | CFG_DRIVE_MA(2)) ||
+			uint32_t want_cfg = tlmm_cfg_write(PGPIO_ID, CFG_OUTPUT | CFG_DRIVE_MA(2));
+			if ((rd(GPIO_CFG(PGPIO_ID)) & (0x3ffu | CFG_EGPIO_ENABLE)) != want_cfg ||
 			    !(rd(GPIO_IO(PGPIO_ID)) & 2)) {
 				give_up("PM8008i reset TLMM gpio did not read back");
 				return false;
@@ -3778,18 +3791,20 @@ exposure(const struct ctab_mode *mode)
 		    (gain == 0 || sensor_write(0x22, (uint16_t)gain, false)) && sensor_write(0xfe, 0x02, false) &&
 		    sensor_write(0xfd, 0x00, false);
 	} else if (hw->regs == REGS_OV16) {
+		bool ov08a10 = strcmp(hw->chip, "OV08A10") == 0;
+
 		if (gain > hw->gain_max) {
 			gain = hw->gain_max;
 		}
-		ok = sensor_table("holdon") &&
+		ok = (ov08a10 || sensor_table("holdon")) &&
 		    (vblank == 0 || (sensor_write(0x380e, (uint16_t)((mode->frame_length + vblank) >> 8), false) &&
 		    sensor_write(0x380f, (uint16_t)((mode->frame_length + vblank) & 0xff), false))) &&
-		    (shutter == 0 || (sensor_write(0x3500, (uint16_t)((shutter >> 16) & 0xf), false) &&
+		    (shutter == 0 || ((ov08a10 || sensor_write(0x3500, (uint16_t)((shutter >> 16) & 0xf), false)) &&
 		    sensor_write(0x3501, (uint16_t)((shutter >> 8) & 0xff), false) &&
 		    sensor_write(0x3502, (uint16_t)(shutter & 0xff), false))) &&
 		    (gain == 0 || (sensor_write(0x3508, (uint16_t)((gain >> 8) & 0x1f), false) &&
 		    sensor_write(0x3509, (uint16_t)(gain & 0xff), false))) &&
-		    sensor_table("holdoff");
+		    (ov08a10 || sensor_table("holdoff"));
 	} else {
 		if (gain > hw->gain_max) {
 			gain = hw->gain_max;
@@ -4110,13 +4125,17 @@ exposure_write(uint32_t lines, uint32_t gain, uint32_t frame_lines)
 		ok = sensor_table("holdon") && sensor_write(0x0340, (uint16_t)frame_lines, true) && sensor_write(0x0202, (uint16_t)lines, true) &&
 		    sensor_write(0x0204, (uint16_t)gain, true) && sensor_table("holdoff");
 		break;
-	case REGS_OV16:
+	case REGS_OV16: {
+		bool ov08a10 = strcmp(hw->chip, "OV08A10") == 0;
+
 		ok = sensor_table("holdon") && sensor_write(0x380e, (uint16_t)(frame_lines >> 8), false) &&
-		    sensor_write(0x380f, (uint16_t)(frame_lines & 0xff), false) && sensor_write(0x3500, (uint16_t)(lines >> 16 & 0xf), false) &&
+		    sensor_write(0x380f, (uint16_t)(frame_lines & 0xff), false) &&
+		    (ov08a10 || sensor_write(0x3500, (uint16_t)(lines >> 16 & 0xf), false)) &&
 		    sensor_write(0x3501, (uint16_t)(lines >> 8 & 0xff), false) && sensor_write(0x3502, (uint16_t)(lines & 0xff), false) &&
 		    sensor_write(0x3508, (uint16_t)(gain >> 8 & 0x1f), false) && sensor_write(0x3509, (uint16_t)(gain & 0xff), false) &&
 		    sensor_table("holdoff");
 		break;
+	}
 	default: {
 		uint32_t extra = frame_lines - darwin_mode->frame_length;
 
