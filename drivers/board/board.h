@@ -72,6 +72,7 @@ enum {
 	HAKIOS_HAS_HAPTIC_AW8697   = 1u << 24,  /* an Awinic AW8697 vibration motor driver (board/haptic.c) */
 	HAKIOS_HAS_SPEAKER_TFA9874 = 1u << 25,  /* two NXP TFA9874 amplifiers on I2C + MI2S (board/speaker.c, board/sound.c) */
 	HAKIOS_HAS_MODEM_SM8350    = 1u << 26,  /* an SM8350's modem (pil_modem@8b800000, 256 MB, PAS 4, SMP2P 435/428) */
+	HAKIOS_HAS_SLPI            = 1u << 27,  /* a dedicated sensors DSP (SLPI: pil_slpi@88200000, PAS 12, SMEM PID 3, board/slpi.c) */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 };
 
@@ -354,6 +355,15 @@ struct hakios_board {
 		uint32_t charge_counter_divisor;        /* the battery manager's charge counter, in this many parts of a uAh */
 		uint8_t battmgr_sm8350;         /* SM8350 QTI battmgr property IDs (12/14..17) and integer percent capacity */
 	} adsp;
+
+	/* the dedicated sensors DSP (board: slpi { }), on SoCs where SSC is separate from ADSP (e.g. SM8350) */
+	struct {
+		const char *firmware;           /* directory with slpi.mdt and its parts ("fw") */
+		uint32_t memory;                /* reserved memory physical base */
+		uint32_t memory_size;           /* reserved memory size */
+		uint32_t fastrpc_stream;        /* APPS SMMU stream ID for sdsprpc compute CB (e.g. 0x541) */
+		uint32_t fastrpc_iova;          /* IOVA base for FastRPC pool (e.g. 0x80000000) */
+	} slpi;
 
 	/* the microphones' codec (board: mic { }) */
 	struct {

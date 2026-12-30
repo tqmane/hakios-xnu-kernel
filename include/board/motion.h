@@ -77,9 +77,20 @@ void hakios_ssc_dsp_up(const struct hakios_qrtr_ops *transport);
 /* Before the DSP goes: the streams stopped and the port given back. */
 void hakios_ssc_dsp_down(void);
 /* The sensors' domain on the audio DSP served its files over FastRPC (board/fastrpc.c, boot-arg sensors=1). */
+struct hakios_fastrpc_ops {
+	bool (*open)(void);
+	int (*send)(const void *message, uint32_t length);
+	uint32_t stream;                /* SMMU stream ID (0 -> default 0x1803) */
+	uint64_t iova_base;             /* IOVA base (0 -> default 0x40000000ull) */
+};
 void hakios_fastrpc_dsp_up(void);
+void hakios_fastrpc_dsp_up_with(const struct hakios_fastrpc_ops *ops);
 void hakios_fastrpc_dsp_down(void);
 void hakios_fastrpc_input(const uint8_t *data, uint32_t length);        /* a message on its channel (the link's thread) */
+/* The dedicated sensors DSP (board/slpi.c, boot-arg sensors=1). */
+void hakios_slpi_init(void);
+void hakios_slpi_stop(void);
+void hakios_slpi_quiesce(void);
 /* Its channel, "fastrpcglink-apps-dsp" (board/adsp.c). */
 bool hakios_adsp_fastrpc_open(void);
 int hakios_adsp_fastrpc_send(const void *message, uint32_t length);

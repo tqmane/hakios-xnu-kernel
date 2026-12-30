@@ -247,6 +247,17 @@ config AUDIO_DSP
 	  sensor hub on the same DSP, its registry served over FastRPC: the motion, light and proximity sensors, steps
 	  (board/ssc.c, board/fastrpc.c).
 
+config SENSOR_DSP
+	bool "The dedicated sensors DSP (SLPI): SSC and FastRPC"
+	default y
+	select QCOM_SCM
+	select QCOM_SMMU
+	select QCOM_QRTR
+	help
+	  On SoCs where the Snapdragon Sensor Core runs on a dedicated SLPI DSP rather than inside the audio DSP
+	  (e.g. SM8350), starts SLPI through TrustZone, serves its sensors' domain over FastRPC, and reads the
+	  sensor hub over QRTR (board/slpi.c with board/fastrpc.c and board/ssc.c, the board's "slpi", sensors=1).
+
 config MODEM_SM7325
 	bool "SM7325's modem: started, its file systems, the SIM, data through the IPA"
 	default y

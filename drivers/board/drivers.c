@@ -18,6 +18,7 @@
 #include <sys/board/apfs_check.h>
 #include <sys/board/audio.h>
 #include <sys/board/input.h>
+#include <sys/board/motion.h>
 #include <sys/board/sparse.h>
 #include <sys/board/virtio_blk.h>
 
@@ -129,6 +130,9 @@ hakios_drivers_init(void)
 	}
 	if (CONFIG_AUDIO_DSP) {
 		hakios_adsp_init();  /* boot-arg adsp=1: the audio DSP; sound, the microphones and the battery's details follow it */
+	}
+	if (CONFIG_SENSOR_DSP) {
+		hakios_slpi_init();  /* boot-arg sensors=1: dedicated sensors DSP (SLPI) */
 	}
 	if (CONFIG_MODEM_SM7325) {
 		hakios_mpss_init();  /* boot-arg modem=1: the modem started and linked (board feature "modem-sm7325") */

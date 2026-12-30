@@ -676,17 +676,48 @@ rail_position(const char *name, uint32_t level, uint32_t *address)
 	return -1;
 }
 
+/* Shared LPASS/SLPI proxy rail refcount (lcx.lvl / lmx.lvl at level 384). */
+static int lpass_rail_refs;
+
 /* The two rails at that level (Linux's proxy request), or given back (level 0). True: RPMh has said done. */
 static bool rails_locked(uint32_t level);
+
+bool hakios_lpass_rails_vote(uint32_t rsc_phys, bool up, bool is_leaving);
+
+bool
+hakios_lpass_rails_vote(uint32_t rsc_phys, bool up, bool is_leaving)
+{
+	bool done = true;
+
+	if (!is_leaving) {
+		hakios_rpmh_lock();
+	}
+	if (rsc.phys == 0 && rsc_phys != 0) {
+		rsc.phys = rsc_phys;
+	}
+	if (up) {
+		if (lpass_rail_refs == 0) {
+			done = rails_locked(384);
+		}
+		if (done) {
+			lpass_rail_refs++;
+		}
+	} else if (lpass_rail_refs > 0) {
+		lpass_rail_refs--;
+		if (lpass_rail_refs == 0) {
+			done = rails_locked(0);
+		}
+	}
+	if (!is_leaving) {
+		hakios_rpmh_unlock();
+	}
+	return done;
+}
 
 static bool
 rails(uint32_t level)
 {
-	bool done;
-	if (!leaving) hakios_rpmh_lock();
-	done = rails_locked(level);
-	if (!leaving) hakios_rpmh_unlock();
-	return done;
+	return hakios_lpass_rails_vote(rsc.phys, level != 0, leaving);
 }
 
 static bool
@@ -3284,8 +3315,10 @@ void
 hakios_adsp_stop(void)
 {
 	battmgr_stop();
-	hakios_ssc_dsp_down();                 /* (the sensors' streams stopped and their port given back first) */
-	hakios_fastrpc_dsp_down();             /* (and the sensors' domain no longer served) */
+	if (!hakios_board_has(HAKIOS_HAS_SLPI)) {
+		hakios_ssc_dsp_down();                 /* (the sensors' streams stopped and their port given back first) */
+		hakios_fastrpc_dsp_down();             /* (and the sensors' domain no longer served) */
+	}
 	hakios_sound_dsp_down();               /* the amplifiers, the stream and the port first, while the DSP still listens */
 	hakios_mic_dsp_down();                 /* ... and the microphones' path: its stream, its votes and clocks, the codec */
 	lck_mtx_lock(&dsp_lock);
@@ -3358,8 +3391,10 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 		hakios_sound_dsp_up();         /* (boot-arg sound=N: the speakers' path, board/sound.c) */
 		hakios_mic_dsp_up();           /* (boot-arg mic=N: the microphones' path, board/mic.c) */
 		battmgr_start();                /* (how the battery is, from the DSP; battmgr=0: not asked) */
-		hakios_fastrpc_dsp_up();        /* (boot-arg sensors=1: its sensors' domain served its files: board/fastrpc.c) */
-		hakios_ssc_dsp_up(&qrtr_ops);   /* (boot-arg sensors=1: the motion sensors, from its sensor hub: board/ssc.c) */
+		if (!hakios_board_has(HAKIOS_HAS_SLPI)) {
+			hakios_fastrpc_dsp_up();        /* (boot-arg sensors=1: its sensors' domain served its files: board/fastrpc.c) */
+			hakios_ssc_dsp_up(&qrtr_ops);   /* (boot-arg sensors=1: the motion sensors, from its sensor hub: board/ssc.c) */
+		}
 	} else {
 		tell("adsp: THE AUDIO DSP DID NOT COME UP: step %u failed (%s); see the kernel's own log for the steps\n", step + 1,
 		    last_write);

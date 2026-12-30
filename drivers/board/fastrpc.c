@@ -46,6 +46,7 @@
 #include <sys/board/motion.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>
+#include "board.h"
 
 extern kern_return_t thread_terminate(thread_t thread);
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -103,23 +104,26 @@ need(struct block *b)
 	return b->base != 0;
 }
 
-static uint32_t
+/* Dedicated exact 32-bit MMIO accessors for APPS SMMU (Gunyah EL2 hypervisor trap). */
+static uint32_t __attribute__((noinline))
 get(struct block *b, uint32_t offset)
 {
+	uint32_t val;
+
 	if (!need(b)) {
 		return 0;
 	}
-	return *(volatile uint32_t *)(b->base + offset);
+	__asm__ volatile ("ldr %w0, [%1]" : "=r" (val) : "r" (b->base + offset) : "memory");
+	return val;
 }
 
-static void
+static void __attribute__((noinline))
 put(struct block *b, uint32_t offset, uint32_t value)
 {
 	if (!need(b)) {
 		return;
 	}
-	*(volatile uint32_t *)(b->base + offset) = value;
-	__asm__ volatile ("dsb sy");
+	__asm__ volatile ("str %w0, [%1]\n\tdsb sy" : : "r" (value), "r" (b->base + offset) : "memory");
 }
 
 #define SMMU_SCR0               0x000
@@ -159,6 +163,17 @@ put(struct block *b, uint32_t offset, uint32_t value)
 #define CALL_BYTES              (512 * 1024)    /* the first of it: one call's arguments at a time */
 
 static struct {
+	bool (*open)(void);
+	int (*send)(const void *message, uint32_t length);
+} frpc_transport = {
+	.open = hakios_adsp_fastrpc_open,
+	.send = hakios_adsp_fastrpc_send,
+};
+static uint32_t frpc_stream = FRPC_STREAM;
+static uint64_t frpc_stream_bits = FRPC_STREAM_BITS;
+static uint64_t frpc_addresses = FRPC_ADDRESSES;
+
+static struct {
 	bool found, on;
 	uint32_t page, pages, match, context, old_smr, old_s2cr, old_sctlr;
 	vm_offset_t tables;             /* the root, one of the second level, POOL_PAGES / 512 of the third */
@@ -190,9 +205,9 @@ space_find(void)
 
 		if (smr >> 31) {
 			used[s2cr & 0xff] = true;
-			if (((stream ^ FRPC_STREAM) & ~mask) == 0) {
+			if (((stream ^ frpc_stream) & ~mask) == 0) {
 				tell("fastrpc: match register %u covers stream %#x already (stream %#x mask %#x, s2cr %#x): it is "
-				    "somebody's, and is left alone\n", n, FRPC_STREAM, stream, mask, s2cr);
+				    "somebody's, and is left alone\n", n, frpc_stream, stream, mask, s2cr);
 				return false;
 			}
 		} else if (space.match == ~0u) {
@@ -231,11 +246,11 @@ space_on(void)
 	}
 	root = (uint64_t *)space.tables;
 	second = (uint64_t *)(space.tables + 4096);
-	root[FRPC_ADDRESSES >> 30 & 0x1ff] = kvtophys((vm_offset_t)second) | 3;
+	root[frpc_addresses >> 30 & 0x1ff] = kvtophys((vm_offset_t)second) | 3;
 	for (uint32_t t = 0; t < thirds; t++) {
 		uint64_t *third = (uint64_t *)(space.tables + (2 + t) * 4096);
 
-		second[((FRPC_ADDRESSES >> 21) & 0x1ff) + t] = kvtophys((vm_offset_t)third) | 3;
+		second[((frpc_addresses >> 21) & 0x1ff) + t] = kvtophys((vm_offset_t)third) | 3;
 		for (unsigned page = 0; page < 512; page++) {
 			third[page] = kvtophys(pool + 4096 * (512 * t + page)) | PTE;
 		}
@@ -269,15 +284,15 @@ space_on(void)
 	put(&apps_smmu_context, SMMU_CB_SCTLR, SMMU_SCTLR_ON);
 	space.on = true;
 	put(&apps_smmu, s2cr, space.context);
-	put(&apps_smmu, smr, 1u << 31 | FRPC_STREAM);
-	if (get(&apps_smmu, smr) != (1u << 31 | FRPC_STREAM) || (get(&apps_smmu, s2cr) & 0x300ff) != space.context ||
+	put(&apps_smmu, smr, 1u << 31 | frpc_stream);
+	if (get(&apps_smmu, smr) != (1u << 31 | frpc_stream) || (get(&apps_smmu, s2cr) & 0x300ff) != space.context ||
 	    !(get(&apps_smmu_context, SMMU_CB_SCTLR) & 1)) {
-		tell("fastrpc: THE SMMU DID NOT TAKE WHAT WAS WRITTEN: stream %#x is not going through context %u\n", FRPC_STREAM,
+		tell("fastrpc: THE SMMU DID NOT TAKE WHAT WAS WRITTEN: stream %#x is not going through context %u\n", frpc_stream,
 		    space.context);
 		return false;
 	}
 	tell("fastrpc: stream %#x goes through context %u of the SMMU (match register %u): %u KB of ours at %#llx for the DSP\n",
-	    FRPC_STREAM, space.context, space.match, POOL_PAGES * 4, FRPC_ADDRESSES);
+	    frpc_stream, space.context, space.match, POOL_PAGES * 4, frpc_addresses);
 	return true;
 }
 
@@ -316,7 +331,7 @@ space_off(void)
 static uint64_t
 dsp_address(vm_offset_t at)
 {
-	return FRPC_STREAM_BITS | (FRPC_ADDRESSES + (at - pool));
+	return frpc_stream_bits | (frpc_addresses + (at - pool));
 }
 
 static void
@@ -448,12 +463,12 @@ frpc_call(uint32_t handle, uint32_t scalars, struct frpc_arg *args, bool kernel,
 		.scalars = scalars, .address = dsp_address(pool), .size = (at + 4095) & ~(size_t)4095,
 	};
 	frpc.calls++;
-	error = hakios_adsp_fastrpc_send(&message, sizeof(message));
+	error = frpc_transport.send(&message, sizeof(message));
 	if (error != 0) {
 		return error;
 	}
 	while (!frpc.answered) {
-		if (!frpc.wanted || !hakios_adsp_fastrpc_open()) {
+		if (!frpc.wanted || !frpc_transport.open()) {
 			return ECANCELED;
 		}
 		sleep_ms(1);
@@ -989,10 +1004,10 @@ frpc_thread(__unused void *parameter, __unused wait_result_t result)
 	int error;
 	unsigned waited;
 
-	for (waited = 0; waited < 15000 && frpc.wanted && !hakios_adsp_fastrpc_open(); waited += 10) {
+	for (waited = 0; waited < 15000 && frpc.wanted && !frpc_transport.open(); waited += 10) {
 		sleep_ms(10);
 	}
-	if (!hakios_adsp_fastrpc_open()) {
+	if (!frpc_transport.open()) {
 		tell("fastrpc: the DSP's channel \"fastrpcglink-apps-dsp\" is not open: the sensors' domain is not served\n");
 		goto out;
 	}
@@ -1136,13 +1151,27 @@ out:
 }
 
 void
-hakios_fastrpc_dsp_up(void)
+hakios_fastrpc_dsp_up_with(const struct hakios_fastrpc_ops *ops)
 {
+	const struct hakios_board *board = hakios_board();
 	uint32_t on = 0;
 	thread_t thread;
 
 	if (!PE_parse_boot_argn("sensors", &on, sizeof(on)) || on == 0 || frpc.runs) {
 		return;
+	}
+	if (ops != NULL && ops->open != NULL && ops->send != NULL) {
+		frpc_transport.open = ops->open;
+		frpc_transport.send = ops->send;
+	} else {
+		frpc_transport.open = hakios_adsp_fastrpc_open;
+		frpc_transport.send = hakios_adsp_fastrpc_send;
+	}
+	frpc_stream = (ops != NULL && ops->stream != 0) ? ops->stream : FRPC_STREAM;
+	frpc_stream_bits = ((uint64_t)(frpc_stream & 0xfu) << 32);
+	frpc_addresses = (ops != NULL && ops->iova_base != 0) ? ops->iova_base : FRPC_ADDRESSES;
+	if (board != NULL && board->smmu.apps != 0) {
+		apps_smmu.phys = board->smmu.apps;
 	}
 	frpc.wanted = true;
 	frpc.runs = true;
@@ -1151,6 +1180,12 @@ hakios_fastrpc_dsp_up(void)
 		return;
 	}
 	thread_deallocate(thread);
+}
+
+void
+hakios_fastrpc_dsp_up(void)
+{
+	hakios_fastrpc_dsp_up_with(NULL);
 }
 
 void

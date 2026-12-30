@@ -163,6 +163,8 @@ BOARD_SCHEMA = {
     'rtc': {'peripheral': (int, True), 'name': (str, False)},
     'adsp': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True),
              'charge_counter_divisor': (int, False), 'battmgr_sm8350': (bool, False)},
+    'slpi': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True),
+             'fastrpc_stream': (int, True), 'fastrpc_iova': (int, True)},
     'gpu': {'model': (str, True), 'chip_id': (int, True), 'firmware': (str, True), 'gmem_kb': (int, True),
             'primitive_fifo': (int, True), 'hang_cycles': (int, True), 'uche_cmdq_config': (int, False),
             'speed_fuse': (int, True), 'gaming_fuse': (int, True), 'highest_bank_bit': (int, True),
@@ -198,7 +200,8 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  'touch-synaptics-tcm': ('pins',),
                  'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'speaker-tfa9874': ('pins', 'clocks', 'rpmh', 'smmu'), 'haptic-aw86927': ('pins',), 'haptic-aw8697': ('pins',),
                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
-                 'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
+                 'adsp': ('rpmh', 'ipc'), 'slpi': ('rpmh', 'ipc', 'smmu'),
+                 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
                  'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh')}
 # ... and the stream of the SMMU that a part's DMA comes in on: [stream ID, mask], from the device tree's iommus
 STREAM_OF = {'speaker-aw88261': 'audio_stream', 'speaker-tfa9874': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'camera-sm7325': 'camera_stream'}
@@ -213,6 +216,7 @@ FEATURE_BOOTARGS = {
     'battery-uefi': 'battery=1',
     'buttons-pmic': 'buttons=1',
     'adsp': 'adsp=1',
+    'slpi': 'sensors=1',
     'display-scan': 'fb_scan=1, the default',
     'gpu-a660': 'gpu=1',
     'virtio': 'virtio_net=1, virtio_input=1',
@@ -237,7 +241,7 @@ FEATURE_BOOTARGS = {
 # features that are a driver of one part as one phone has it wired, by the first word of their names
 PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem')
 # ... and of the board's own file
-FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
+FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'adsp': 'adsp', 'slpi': 'slpi', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
                           'haptic-aw86927': 'haptic', 'haptic-aw8697': 'haptic', 'speaker-aw88261': 'speaker', 'speaker-tfa9874': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
                           'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'touch-synaptics-tcm': 'touch_i2c', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
                           'imu-bmi160': 'imu', 'bluetooth-wcn6750': 'bt_wcn6750'}
@@ -835,6 +839,18 @@ def load(problems=None):
                 problems.add(f'{rel} [adsp]', 'charge_counter_divisor must not be 0')
             if not re.fullmatch(r'[A-Za-z0-9._-]+', adsp['firmware']):
                 problems.add(f'{rel} [adsp]', 'firmware: the name of a directory of the root, without slashes')
+        slpi = data.get('slpi')
+        if slpi is not None:
+            if slpi['memory_size'] == 0 or slpi['memory_size'] & 0xfff:
+                problems.add(f'{rel} [slpi]', 'memory_size: whole pages, and not 0')
+            if slpi['memory'] == 0 or slpi['memory'] & 0xfff:
+                problems.add(f'{rel} [slpi]', 'memory: the address of the DSP\'s reserved memory, on a page, and not 0')
+            if slpi['fastrpc_stream'] == 0:
+                problems.add(f'{rel} [slpi]', 'fastrpc_stream: APPS SMMU stream ID must not be 0')
+            if slpi['fastrpc_iova'] == 0 or slpi['fastrpc_iova'] & 0xfff:
+                problems.add(f'{rel} [slpi]', 'fastrpc_iova: IOVA base must be page-aligned and not 0')
+            if not re.fullmatch(r'[A-Za-z0-9._-]+', slpi['firmware']):
+                problems.add(f'{rel} [slpi]', 'firmware: the name of a directory of the root, without slashes')
         gpu = data.get('gpu')
         if gpu is not None:
             speeds, levels = gpu['speeds_khz'], gpu['speed_levels']
@@ -1189,6 +1205,12 @@ def table_text(socs, boards):
                        f'.memory_size = {adsp["memory_size"]:#010x}, '
                        f'.charge_counter_divisor = {adsp.get("charge_counter_divisor", 1)}, '
                        f'.battmgr_sm8350 = {int(adsp.get("battmgr_sm8350", False))} }},')
+        slpi = board.get('slpi')
+        if slpi:
+            out.append(f'\t\t.slpi = {{ .firmware = {c_string(slpi["firmware"])}, .memory = {slpi["memory"]:#010x}, '
+                       f'.memory_size = {slpi["memory_size"]:#010x}, '
+                       f'.fastrpc_stream = {slpi["fastrpc_stream"]:#x}, '
+                       f'.fastrpc_iova = {slpi["fastrpc_iova"]:#010x} }},')
         radio = board.get('wifi')
         if radio:
             supplies = ", ".join(c_string(name) for name in radio.get("supplies", ["", "", ""]))
