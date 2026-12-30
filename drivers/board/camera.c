@@ -3308,13 +3308,11 @@ csiphy_dphy_v123(unsigned settle)
 
 	for (unsigned l = 0; l < 5; l++) {
 		uint32_t b = bases[l];
-		bool clk_like = (l == 1 || l == 4);
+		bool clk_like = (l == 1);
 
 		if (!blk_put(csiphy, "CSIPHY", b + 0x30, 0x00, true) ||
 		    !blk_put(csiphy, "CSIPHY", b + 0x24, 0x00, true) ||
 		    (l == 1 && !blk_put(csiphy, "CSIPHY", b + 0x28, 0x04, true)) ||
-		    (l == 3 && !blk_put(csiphy, "CSIPHY", b + 0x28, 0x0a, true)) ||
-		    (l == 4 && !blk_put(csiphy, "CSIPHY", b + 0x28, 0x0e, true)) ||
 		    !blk_put(csiphy, "CSIPHY", b + 0x00, clk_like ? 0x80 : 0x91, true) ||
 		    (clk_like && !blk_put(csiphy, "CSIPHY", b + 0x0c, 0xff, true)) ||
 		    !blk_put(csiphy, "CSIPHY", b + 0x38, clk_like ? 0x1f : 0xfe, true) ||
