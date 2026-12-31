@@ -12,6 +12,7 @@ import os
 import pathlib
 import plistlib
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -124,12 +125,19 @@ def write_root_manifest(tree: pathlib.Path, manifest_path: pathlib.Path) -> None
     manifest_path.write_text('\n'.join(lines) + '\n', encoding='utf-8', newline='\n')
 
 
+def force_rmtree(path: pathlib.Path) -> None:
+    def _onexc(fn, p, _exc):
+        os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+        fn(p)
+    shutil.rmtree(path, onexc=_onexc)
+
+
 def build_jobs(ios: pathlib.Path, jobs_dir: pathlib.Path, jobs: list[str], allow: list[str]) -> None:
     """Invoke userland/userland/mkjobs.py natively with Windows Python."""
     jobsrc = ios / 'jobsrc'
     # Windows directory junctions avoid requiring Developer Mode for symlinks.
     if jobsrc.exists():
-        shutil.rmtree(jobsrc)
+        force_rmtree(jobsrc)
     jobsrc.mkdir(parents=True)
     for name, target in [('rootfs', ios / 'rootfs'), ('cryptex', ios / 'cryptex' / 'os'),
                          ('cryptex-app', ios / 'cryptex' / 'app')]:
@@ -139,7 +147,7 @@ def build_jobs(ios: pathlib.Path, jobs_dir: pathlib.Path, jobs: list[str], allow
         subprocess.run(['cmd', '/c', 'mklink', '/J', str(dst), str(target)], check=True,
                        capture_output=True)
     if jobs_dir.exists():
-        shutil.rmtree(jobs_dir)
+        force_rmtree(jobs_dir)
     jobs_dir.mkdir(parents=True)
     shutil.copy2(US / 'launchd' / 'demo.plist', jobs_dir / 'demo.plist')
     env = os.environ.copy()
@@ -222,7 +230,7 @@ def main() -> int:
         raise SystemExit(f'win_root26: missing {var_skel}')
 
     if tree.exists():
-        shutil.rmtree(tree)
+        force_rmtree(tree)
     for sub in ('sbin', 'bin', 'etc', 'lib', 'share', 'LaunchDaemons'):
         (tree / sub).mkdir(parents=True, exist_ok=True)
 

@@ -443,8 +443,9 @@ llcc_quiesce(void)
  */
 #define PARK_MS                 8               /* how often the big cores' load is looked at */
 #define PARK_BUSY               85              /* % busy of the least busy big core: every big core is taken */
+#define PARK_BUSY_TIMES         3               /* ... that many looks in a row (24 ms) */
 #define PARK_CALM               60              /* % busy of the least busy big core under which the small ones go again */
-#define PARK_CALM_TIMES         8               /* ... that many looks in a row (64 ms) */
+#define PARK_CALM_TIMES         20              /* ... that many looks in a row (160 ms) */
 extern void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
 extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);    /* osfmk/arm64/machine_routines.c (patches/0002) */
 
@@ -650,7 +651,7 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 {
 	const ml_topology_info_t *topology = ml_get_topology_info();
 	uint64_t idle_before[MAX_CPUS] = { 0 }, then = mach_absolute_time(), said = then, ten;
-	uint32_t big = 0, all = 0, calm = 0;
+	uint32_t big = 0, all = 0, calm = 0, busy_streak = 0;
 	bool parked;
 
 	for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS && i < 32; i++) {
@@ -698,16 +699,21 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 		}
 		if (!parking) {
 			/* (no parking: the governor alone) */
-		} else if (parked && least >= PARK_BUSY) {
-			sched_perfcontrol_update_recommended_cores(all);
-			parked = false;
-			calm = 0;
-			park_stat.unparked++;
+		} else if (parked) {
+			busy_streak = least >= PARK_BUSY ? busy_streak + 1 : 0;
+			if (busy_streak >= PARK_BUSY_TIMES) {
+				sched_perfcontrol_update_recommended_cores(all);
+				parked = false;
+				calm = 0;
+				busy_streak = 0;
+				park_stat.unparked++;
+			}
 		} else if (!parked) {
 			calm = least < PARK_CALM ? calm + 1 : 0;
 			if (calm >= PARK_CALM_TIMES) {
 				sched_perfcontrol_update_recommended_cores(big);
 				parked = true;
+				busy_streak = 0;
 				park_stat.parks++;
 			}
 		}

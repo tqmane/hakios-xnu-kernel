@@ -96,8 +96,10 @@ enum tcm_touch_code {
 	TCM_TOUCH_TUNING_0D_BUTTONS_VARIANCE = 0x82,
 };
 
-#define POLL_MS                 8
-#define IDLE_LOOKS              10
+#define POLL_MS                 4
+#define DOWN_POLL_MS            2
+#define IDLE_LOOKS              20
+#define DOWN_IDLE_LOOKS         32
 #define LIFT_US                 250000
 #define TROUBLE_LOOKS           125
 #define TROUBLE_RESETS          3
@@ -876,9 +878,18 @@ bring_up(void)
 	if (steps < 4) {
 		return STEPS_MADE;
 	}
-	say("synaptics_tcm: step 4: raw I2C identify on gpio%u/%u addr 0x%02x\n", PIN_SDA, PIN_SCL, ADDRESS);
+	say("synaptics_tcm: step 4: raw I2C identify on gpio%u/%u addr 0x%02x (half_bit_us=%u)\n",
+	    PIN_SDA, PIN_SCL, ADDRESS, i2c_bus.half_bit_us ? i2c_bus.half_bit_us : 5);
 	if (!identify_and_configure(steps >= 5)) {
-		return NO_CHIP;
+		if (i2c_bus.half_bit_us > 0 && i2c_bus.half_bit_us < 5) {
+			say("synaptics_tcm: retrying identify at 100 kHz (half_bit_us=5)\n");
+			i2c_bus.half_bit_us = 5;
+			if (!identify_and_configure(steps >= 5)) {
+				return NO_CHIP;
+			}
+		} else {
+			return NO_CHIP;
+		}
 	}
 	return steps < 5 ? STEPS_MADE : READY;
 }
@@ -938,7 +949,7 @@ poll_once(unsigned tick)
 	bool pending = !gpio_get(PIN_INT), down = fingers_down() != 0;
 	uint64_t now;
 
-	if (!pending && !down && tick % IDLE_LOOKS != 0) {
+	if (!pending && tick % (down ? DOWN_IDLE_LOOKS : IDLE_LOOKS) != 0) {
 		return true;
 	}
 	for (unsigned drained = 0; drained < 4; drained++) {
@@ -1055,7 +1066,7 @@ synaptics_tcm_thread(__unused void *parameter, __unused wait_result_t result)
 			break;
 		}
 		done();
-		wait_ms(fingers_down() ? 4 : POLL_MS);
+		wait_ms(fingers_down() ? DOWN_POLL_MS : POLL_MS);
 	}
 	thread_terminate(current_thread());
 }
@@ -1097,6 +1108,14 @@ hakios_synaptics_tcm_init(void)
 	}
 	i2c_bus.sda = PIN_SDA;
 	i2c_bus.scl = PIN_SCL;
+	{
+		uint32_t i2c_us = 1;
+		if (PE_parse_boot_argn("touch_i2c_us", &i2c_us, sizeof(i2c_us)) && i2c_us >= 1 && i2c_us <= 10) {
+			i2c_bus.half_bit_us = (uint8_t)i2c_us;
+		} else {
+			i2c_bus.half_bit_us = 1;
+		}
+	}
 	PE_parse_boot_argn("touch_flip", &flip, sizeof(flip));
 	PE_parse_boot_argn("synaptics_tcm_trace", &trace, sizeof(trace));
 	PE_parse_boot_argn("synaptics_tcm_steps", &steps, sizeof(steps));

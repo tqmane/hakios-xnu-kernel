@@ -666,6 +666,8 @@ public:
 	void flipStart(void);
 	unsigned flipBack(void);
 	bool pollFlipSettle(void);
+	void flipWaitPending(void);
+	void flipCheckUnderrun(void);
 	void flipSettle(void);
 	void flipShow(unsigned buffer);
 	void flipShowSurface(MiniIOSurface * s, uint64_t address);
@@ -1507,7 +1509,7 @@ IOMobileFramebuffer::pollFlipSettle(void)
 }
 
 void
-IOMobileFramebuffer::flipSettle(void)
+IOMobileFramebuffer::flipWaitPending(void)
 {
 	bool pending = false;
 	const uint32_t flushMask = (1u << fFlipBit) | (fPipe2Regs != NULL ? (1u << fFlipBit2) : 0u);
@@ -1519,45 +1521,74 @@ IOMobileFramebuffer::flipSettle(void)
 	} else {
 		pending = fPending != FLIP_NONE || fPendingSurface != NULL;
 	}
-	if (pending) {
-		bool taken = false;
+	if (!pending) {
+		return;
+	}
+	const uint64_t waitStart = mach_absolute_time();
+	const uint64_t deadline = waitStart + usToAbs(25000);
+	bool taken = false, sleptForTe = false;
 
-		for (uint32_t waited = 0; waited < 250 && !taken; waited++) {          /* (25 ms: three refreshes) */
-			hakios_mmio_watch("ctl0 CTL_FLUSH (flipSettle)", fCtlPhys + CTL_FLUSH);
-			taken = (fCtlRegs[CTL_FLUSH / 4] & flushMask) == 0;
-			hakios_mmio_watch(NULL, 0);
-			if (taken && gPanel.ok && !hakios_display_scan_video()) {
-				uint32_t curFrame = 0, curLine = 0;
-				if (hakios_display_scan(&curFrame, &curLine) && (int32_t)(curFrame - fFlipFrame) < 1) {
-					taken = false;
+	while (!taken) {          /* (25 ms: three refreshes) */
+		hakios_mmio_watch("ctl0 CTL_FLUSH (flipSettle)", fCtlPhys + CTL_FLUSH);
+		taken = (fCtlRegs[CTL_FLUSH / 4] & flushMask) == 0;
+		hakios_mmio_watch(NULL, 0);
+		if (taken && gPanel.ok && !hakios_display_scan_video()) {
+			uint32_t curFrame = 0, curLine = 0;
+			if (hakios_display_scan(&curFrame, &curLine) && (int32_t)(curFrame - fFlipFrame) < 1) {
+				taken = false;
+				if (!sleptForTe) {
+					sleptForTe = true;
+					scanObserve();
+					if (gPanel.ok && gPanel.period != 0) {
+						uint64_t now = mach_absolute_time();
+						uint64_t nextTe = scanNextStart(now);
+						if (nextTe > now + usToAbs(400) && nextTe - now < gPanel.period) {
+							uint64_t wakeAt = nextTe - usToAbs(250);
+							if (wakeAt > deadline) {
+								wakeAt = deadline;
+							}
+							clock_delay_until(wakeAt);
+							continue;
+						}
+					}
 				}
 			}
-			if (!taken) {
-				delay_for_interval(100, NSEC_PER_USEC);
+		}
+		if (!taken) {
+			if (mach_absolute_time() >= deadline) {
+				break;
 			}
-		}
-		fStatFlushLate += !taken;
-		MiniIOSurface * drop = NULL;
-		if (!fFlipQuiescing && fFlipLock != NULL) {
-			IOLockLock(fFlipLock);
-		}
-		if (fPending != FLIP_NONE || fPendingSurface != NULL) {
-			if (fFrontSurface != NULL) {
-				OSDecrementAtomic((volatile SInt32 *) &fFrontSurface->shownReading);
-				drop = fFrontSurface;
-			}
-			fFront = fPending;
-			fFrontSurface = fPendingSurface;
-			fPending = FLIP_NONE;
-			fPendingSurface = NULL;
-		}
-		if (!fFlipQuiescing && fFlipLock != NULL) {
-			IOLockUnlock(fFlipLock);
-		}
-		if (drop != NULL) {
-			MiniIOSurfaceDrop(drop);
+			delay_for_interval(100, NSEC_PER_USEC);
 		}
 	}
+	fStatFlushLate += !taken;
+	MiniIOSurface * drop = NULL;
+	if (!fFlipQuiescing && fFlipLock != NULL) {
+		IOLockLock(fFlipLock);
+	}
+	if (fPending != FLIP_NONE || fPendingSurface != NULL) {
+		if (fFrontSurface != NULL) {
+			OSDecrementAtomic((volatile SInt32 *) &fFrontSurface->shownReading);
+			drop = fFrontSurface;
+		}
+		fFront = fPending;
+		fFrontSurface = fPendingSurface;
+		fPending = FLIP_NONE;
+		fPendingSurface = NULL;
+	}
+	if (!fFlipQuiescing && fFlipLock != NULL) {
+		IOLockUnlock(fFlipLock);
+	}
+	if (drop != NULL) {
+		MiniIOSurfaceDrop(drop);
+	}
+}
+
+void
+IOMobileFramebuffer::flipCheckUnderrun(void)
+{
+	const uint32_t flushMask = (1u << fFlipBit) | (fPipe2Regs != NULL ? (1u << fFlipBit2) : 0u);
+
 	/* the interface starved since the last look (its underrun): counted, and in the first frames after the first flips the
 	 * sign that the controller cannot fetch this kernel's memory -- flipping undone */
 	hakios_mmio_watch("intf INTR_STATUS (flipSettle)", fIntfPhys + INTF_INTR_STATUS);
@@ -1583,6 +1614,13 @@ IOMobileFramebuffer::flipSettle(void)
 		}
 	}
 	fFlipChecks++;
+}
+
+void
+IOMobileFramebuffer::flipSettle(void)
+{
+	flipWaitPending();
+	flipCheckUnderrun();
 }
 
 /* The buffer the next frame is drawn into: not the one on the panel (flipSettle first). With the lock held. */
@@ -2758,6 +2796,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			fScanTarget = fScanLastTarget = target;
 		}
 	}
+	if (fFlipCount != 0 && fGraphics) {
+		flipWaitPending();
+		began = mach_absolute_time();
+	}
 	IOLockLock(fLock);
 	if (gFps && (fSecStart == 0 || began - fSecStart >= usToAbs(1000000))) {
 		/* a second over: said when anything moved in it (a still screen draws nothing, which is no frame rate) */
@@ -2805,7 +2847,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	MiniIOSurface * scanned = NULL;
 	uint64_t scannedAt = 0;
 	if (fFlipCount != 0 && fGraphics) {
-		flipSettle();
+		flipCheckUnderrun();
 		if (fFlipCount != 0) {
 			scanned = scanoutOf(swap, surfaces, &scannedAt);
 			if (scanned == NULL) {

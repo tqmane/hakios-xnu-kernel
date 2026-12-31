@@ -55,7 +55,7 @@
 		gcc-debug-gpucc = <0x153>;
 		speeds-khz = <315000 443000 540000 676000 840000>;
 		speed-levels = <64 128 192 256 416>;
-		default-speed = <3>;
+		default-speed = <5>;
 	};
 
 	thermal {
@@ -260,6 +260,6 @@
 	boot {
 		fastboot-product = "lahaina";
 		cpus = <8>;
-		bootargs = "launchd_unsecure_cache=1", "debug=0x8", "console_screen=1", "arcturus_hud=0", "vm_compression_limit=65536";
+		bootargs = "launchd_unsecure_cache=1", "debug=0x8", "console_screen=1", "arcturus_hud=0", "vm_compression_limit=65536", "th_trip=780", "th_clear=680", "poster_collections=1";
 	};
 };
