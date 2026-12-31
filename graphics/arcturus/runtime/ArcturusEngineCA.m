@@ -2173,7 +2173,7 @@ HM_REFUSES_OUT_LOUD
 - (ArcturusBuffer *)hakiosArenaBytes:(const void *)bytes length:(NSUInteger)length offset:(NSUInteger *)offset;
 - (void)hakiosTurnAtCommit:(id)texture;
 - (void)hakiosNoteNoCopyWriteBack:(id)obj;
-- (void)hakiosNoteDiagOutTarget:(ArcturusTexture *)texture passId:(int)passId loadAction:(NSUInteger)load att1:(NSUInteger)att1 att2:(NSUInteger)att2 draws:(NSMutableArray *)draws;
+- (void)hakiosNoteDiagOutTarget:(ArcturusTexture *)texture passId:(int)passId loadAction:(NSUInteger)load att1:(NSUInteger)att1 att2:(NSUInteger)att2 att2Tex:(id)att2Tex draws:(NSMutableArray *)draws;
 - (arcturus_engine_cb *)hakiosCommandBuffer;
 - (double)hakiosCreatedAt;
 @end
@@ -7990,13 +7990,51 @@ hm_shadow_target(id t, id<MTLCommandBuffer> cb)
 	}
 }
 
-- (void)hakiosNoteDiagOutTarget:(ArcturusTexture *)texture passId:(int)passId loadAction:(NSUInteger)load att1:(NSUInteger)att1 att2:(NSUInteger)att2 draws:(NSMutableArray *)draws
+- (void)hakiosNoteDiagOutTarget:(ArcturusTexture *)texture passId:(int)passId loadAction:(NSUInteger)load att1:(NSUInteger)att1 att2:(NSUInteger)att2 att2Tex:(id)att2Tex draws:(NSMutableArray *)draws
 {
 	if (texture == nil) return;
 	@synchronized (self) {
 		if (_diagOutTargets == nil) _diagOutTargets = [[NSMutableArray alloc] init];
-		[_diagOutTargets addObject:@[ @(passId), texture, @(load), @(att1), @(att2), draws != nil ? draws : @[] ]];
+		[_diagOutTargets addObject:@[ @(passId), texture, @(load), @(att1), @(att2), draws != nil ? draws : @[], att2Tex != nil ? att2Tex : [NSNull null] ]];
 	}
+}
+
+static long
+hm_diag_tex_nz(id obj)
+{
+	if (obj == nil || ![obj isKindOfClass:[ArcturusTexture class]]) return -1;
+	arcturus_engine_texture *at = [(ArcturusTexture *)obj hakiosTexture];
+	if (at == NULL) return -1;
+	unsigned origin = arcturus_engine_texture_origin(at);
+	unsigned w = arcturus_engine_texture_width(at);
+	unsigned h = arcturus_engine_texture_height(at);
+	uint64_t bpr = arcturus_engine_texture_bytes_per_row(at);
+	unsigned bpp = arcturus_engine_texture_bytes_per_pixel(at);
+	const uint8_t *base = (const uint8_t *)arcturus_engine_texture_contents(at);
+	if (origin == 3 || base == NULL || w == 0 || h == 0 || bpr < (uint64_t)w * bpp) return -1;
+	long nz = 0;
+	if (bpp == 1) {
+		for (unsigned y = 0; y < h; y++) {
+			const uint8_t *row = base + (uint64_t)y * bpr;
+			for (unsigned x = 0; x < w; x++) if (row[x] != 0) nz++;
+		}
+	} else if (bpp == 4) {
+		for (unsigned y = 0; y < h; y++) {
+			const uint32_t *row = (const uint32_t *)(base + (uint64_t)y * bpr);
+			for (unsigned x = 0; x < w; x++) if (row[x] != 0) nz++;
+		}
+	} else if (bpp == 8) {
+		for (unsigned y = 0; y < h; y++) {
+			const uint16_t *row = (const uint16_t *)(base + (uint64_t)y * bpr);
+			for (unsigned x = 0; x < w; x++) {
+				if ((row[x * 4 + 0] & 0x7fffu) || (row[x * 4 + 1] & 0x7fffu) ||
+				    (row[x * 4 + 2] & 0x7fffu) || (row[x * 4 + 3] & 0x7fffu)) nz++;
+			}
+		}
+	} else {
+		return -1;
+	}
+	return nz;
 }
 
 static float
@@ -8084,16 +8122,17 @@ hm_shadow_targets(MTLRenderPassDescriptor *d, id<MTLCommandBuffer> cb)
 			id t0 = c0 != nil ? [c0 texture] : nil;
 			if (t0 != nil && [t0 isKindOfClass:[ArcturusTexture class]]) {
 				NSUInteger w = [t0 width], h = [t0 height];
-				if (w >= 96 && w <= 192 && h >= 96 && h <= 192) {
+				if (w >= 64 && w <= 256 && h >= 64 && h <= 256) {
 					int pid = __sync_fetch_and_add(&passSeq, 1);
-					if (pid < 240) {
+					if (pid < 1200) {
 						MTLRenderPassColorAttachmentDescriptor *c1 = [[descriptor colorAttachments] objectAtIndexedSubscript:1];
 						MTLRenderPassColorAttachmentDescriptor *c2 = [[descriptor colorAttachments] objectAtIndexedSubscript:2];
+						id t2 = (c2 != nil) ? [c2 texture] : nil;
 						NSUInteger a1 = (c1 != nil && [c1 texture] != nil) ? [[c1 texture] pixelFormat] : 0;
-						NSUInteger a2 = (c2 != nil && [c2 texture] != nil) ? [[c2 texture] pixelFormat] : 0;
+						NSUInteger a2 = t2 != nil ? [t2 pixelFormat] : 0;
 						NSMutableArray *draws = [NSMutableArray array];
 						[encoder hakiosSetDiagDraws:draws];
-						[self hakiosNoteDiagOutTarget:(ArcturusTexture *)t0 passId:pid loadAction:[c0 loadAction] att1:a1 att2:a2 draws:draws];
+						[self hakiosNoteDiagOutTarget:(ArcturusTexture *)t0 passId:pid loadAction:[c0 loadAction] att1:a1 att2:a2 att2Tex:(pid <= 20 ? t2 : nil) draws:draws];
 					}
 				}
 			}
@@ -9405,12 +9444,12 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		[writeBacks release];
 		if (hm_diag_icon_on() && hm_is_iconservices()) {
 			static pthread_mutex_t diagLock = PTHREAD_MUTEX_INITIALIZER;
-			static int f16Lines;
-			static int catCount[7];
+			static int f16Orig1Lines, f16MultiLines, fmt65Lines;
+			static int catCount[8];
 			static int nonF16NzLines;
 			static int zeroFmt90, zeroFmt80, zeroFmt10;
-			static int nzDump90, nzDump10, zeroDump90, zeroDump10;
-			static const char *const kCats[7] = { "WALLET", "TV_GOOD", "GAMES", "PHOTOS", "SETTINGS", "HEALTH", "FACETIME_GOOD" };
+			static int nzDump90, nzDump80, nzDump10, zeroDump90, zeroDump80, zeroDump10;
+			static const char *const kCats[8] = { "WALLET", "TV_GOOD", "GAMES", "PHOTOS", "SETTINGS", "HEALTH", "MAIL", "FACETIME_GOOD" };
 
 			for (NSArray *entry in diagOuts) {
 				int pid = [[entry objectAtIndex:0] intValue];
@@ -9419,6 +9458,12 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 				int att1Fmt = [[entry objectAtIndex:3] intValue];
 				int att2Fmt = [[entry objectAtIndex:4] intValue];
 				NSArray *draws = [entry objectAtIndex:5];
+				id att2Tex = [entry count] > 6 ? [entry objectAtIndex:6] : nil;
+				char a2s[24] = "";
+				if (pid <= 20) {
+					long a2nz = hm_diag_tex_nz(att2Tex);
+					if (a2nz >= 0) snprintf(a2s, sizeof(a2s), " a2nz=%ld", a2nz);
+				}
 				arcturus_engine_texture *at = [tex hakiosTexture];
 				if (at == NULL) continue;
 				unsigned origin = arcturus_engine_texture_origin(at);
@@ -9430,10 +9475,10 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 				const uint8_t *base = (const uint8_t *)arcturus_engine_texture_contents(at);
 				if (origin == 3 || base == NULL || bpr < (uint64_t)w * bpp || w == 0 || h == 0) {
 					pthread_mutex_lock(&diagLock);
-					if (f16Lines < 80) {
-						f16Lines++;
-						hm_print("diag-icon: id=%d %ux%u fmt=%u orig=%u load=%d a1=%d a2=%d nd=%lu (unreadable)\n",
-							 pid, w, h, fmt, origin, loadAct, att1Fmt, att2Fmt, (unsigned long)[draws count]);
+					if (pid <= 20 || f16MultiLines < 90) {
+						if (f16MultiLines < 90) f16MultiLines++;
+						hm_print("diag-icon: id=%d %ux%u fmt=%u orig=%u load=%d a1=%d a2=%d nd=%lu (unreadable)%s\n",
+							 pid, w, h, fmt, origin, loadAct, att1Fmt, att2Fmt, (unsigned long)[draws count], a2s);
 					}
 					pthread_mutex_unlock(&diagLock);
 					continue;
@@ -9466,36 +9511,52 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 						pb[p] = hm_f16_to_f32(q[2]);
 					}
 					int cat = -1;
-					if (((w == 128 && h == 128) || (w == 130 && h == 130)) && [draws count] >= 2) {
+					if (w >= 128 && h >= 128 && [draws count] >= 4) {
 						float r16 = pr[0], g16 = pg[0], b16 = pb[0];
 						float r64 = pr[1], g64 = pg[1], b64 = pb[1];
 						float rT = pr[2], gT = pg[2], bT = pb[2];
-						float rH = pr[3], gH = pg[3], bH = pb[3];
-						if (r16 > 0.82f && r16 < 0.97f && fabsf(r16 - g16) < 0.04f && fabsf(g16 - b16) < 0.04f) cat = 0;
-						else if (r16 > 0.07f && r16 < 0.18f && fabsf(r16 - g16) < 0.03f && fabsf(g16 - b16) < 0.03f) cat = 1;
-						else if (r16 > 0.95f && g16 > 0.90f && b16 > 0.70f && b16 < 0.92f) cat = 2;
-						else if (r16 > 0.97f && g16 > 0.97f && b16 > 0.97f && rT > 0.95f && gT > 0.95f && bT < 0.15f) cat = 3;
-						else if (r16 > 0.38f && r16 < 0.75f && fabsf(r16 - g16) < 0.05f && fabsf(g16 - b16) < 0.05f && r64 > 0.97f && g64 > 0.97f && b64 > 0.97f) cat = 4;
-						else if (r16 > 0.97f && g16 > 0.97f && b16 > 0.97f && rH > 0.95f && gH > 0.85f && bH > 0.85f && r64 > 0.97f && g64 > 0.97f && b64 > 0.97f) cat = 5;
-						else if (g16 > 0.85f && r16 > 0.20f && r16 < 0.45f && b16 > 0.30f && b16 < 0.55f) cat = 6;
+						float rH = pr[3];
+						if (r16 > 0.70f && r16 < 0.92f && fabsf(r16 - g16) < 0.05f && fabsf(g16 - b16) < 0.05f) cat = 0;
+						else if (r16 > 0.005f && r16 < 0.06f && fabsf(r16 - g16) < 0.02f && fabsf(g16 - b16) < 0.02f) cat = 1;
+						else if (r16 > 0.90f && g16 > 0.85f && b16 > 0.45f && b16 < 0.85f) cat = 2;
+						else if (r16 > 0.95f && g16 > 0.95f && b16 > 0.95f &&
+							 ((gT > 0.85f && bT > 0.85f && rT < 0.55f) || (rT > 0.85f && gT > 0.85f && bT < 0.25f))) cat = 3;
+						else if ((r16 > 0.12f && r16 < 0.65f && fabsf(r16 - g16) < 0.05f && fabsf(g16 - b16) < 0.05f &&
+							  r64 > 0.92f && g64 > 0.92f && b64 > 0.92f) ||
+							 (r16 > 0.95f && g16 > 0.95f && b16 > 0.95f && r64 > 0.95f && g64 > 0.95f && b64 > 0.95f &&
+							  rT > 0.12f && rT < 0.45f && fabsf(rT - bT) < 0.05f)) cat = 4;
+						else if (r16 > 0.95f && g16 > 0.95f && b16 > 0.95f && r64 > 0.95f && g64 > 0.95f && b64 > 0.95f &&
+							 rT > 0.85f && gT > 0.85f && bT > 0.85f && rH > 0.85f) cat = 5;
+						else if (b16 > 0.85f && g16 > 0.35f && r16 < 0.10f && r64 > 0.90f && g64 > 0.90f && b64 > 0.90f) cat = 6;
+						else if (g16 > 0.85f && r16 > 0.20f && r16 < 0.45f && b16 > 0.30f && b16 < 0.55f) cat = 7;
 					}
-					BOOL logIcon = (origin == 1) || (w == 130 && h == 130 && origin == 0 && nz > 1000) || (cat >= 0);
+					BOOL early = (pid == 9 || pid == 14);
 					BOOL dumpDraws = NO;
+					const char *dumpTag = NULL;
 					pthread_mutex_lock(&diagLock);
-					if (logIcon && f16Lines < 80) {
-						f16Lines++;
-						hm_print("diag-icon: id=%d %ux%u fmt=%u orig=%u load=%d a1=%d a2=%d nd=%lu nz=%u max=%.2f p16=%.2f,%.2f,%.2f p64=%.2f,%.2f,%.2f pT=%.2f,%.2f,%.2f pH=%.2f,%.2f,%.2f pBL=%.2f,%.2f,%.2f\n",
+					BOOL wantOrig1 = (origin == 1 && f16Orig1Lines < 60);
+					BOOL wantMulti = (w >= 128 && [draws count] >= 4 && f16MultiLines < 90);
+					BOOL logIcon = (pid <= 20) || wantOrig1 || wantMulti || (cat >= 0);
+					if (logIcon) {
+						if (wantOrig1) f16Orig1Lines++;
+						if (wantMulti) f16MultiLines++;
+						hm_print("diag-icon: id=%d %ux%u fmt=%u orig=%u load=%d a1=%d a2=%d nd=%lu nz=%u max=%.2f p16=%.2f,%.2f,%.2f p64=%.2f,%.2f,%.2f pT=%.2f,%.2f,%.2f pH=%.2f,%.2f,%.2f pBL=%.2f,%.2f,%.2f%s\n",
 							 pid, w, h, fmt, origin, loadAct, att1Fmt, att2Fmt, (unsigned long)[draws count], nz, maxRGB,
 							 pr[0], pg[0], pb[0], pr[1], pg[1], pb[1], pr[2], pg[2], pb[2],
-							 pr[3], pg[3], pb[3], pr[4], pg[4], pb[4]);
+							 pr[3], pg[3], pb[3], pr[4], pg[4], pb[4], a2s);
 					}
-					if (cat >= 0 && catCount[cat] < 2) {
+					if (early) {
+						dumpDraws = YES;
+						dumpTag = "EARLY";
+					} else if (cat >= 0 && catCount[cat] < 1) {
 						catCount[cat]++;
 						dumpDraws = YES;
+						dumpTag = kCats[cat];
 					}
 					if (dumpDraws) {
-						for (NSUInteger di = 0; di < [draws count]; di++) {
-							hm_print("diag-draw: [%s id=%d #%u] %s\n", kCats[cat], pid, (unsigned)di, [[draws objectAtIndex:di] UTF8String]);
+						NSUInteger lim = [draws count] < 36 ? [draws count] : 36;
+						for (NSUInteger di = 0; di < lim; di++) {
+							hm_print("diag-draw: [%s id=%d #%u] %s\n", dumpTag, pid, (unsigned)di, [[draws objectAtIndex:di] UTF8String]);
 						}
 					}
 					pthread_mutex_unlock(&diagLock);
@@ -9528,33 +9589,43 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 						memcpy(&p64, base + y2 * bpr + x2 * 4, 4);
 					}
 					BOOL logIcon = NO, dumpDraws = NO;
-					const char *tag = (fmt == 90) ? "FMT90" : (fmt == 10) ? "FMT10" : "FMT80";
+					const char *tag = (fmt == 90) ? "FMT90" : (fmt == 10) ? "FMT10" : (fmt == 65) ? "FMT65" : "FMT80";
 					pthread_mutex_lock(&diagLock);
-					if (nz > 0) {
-						if (nonF16NzLines < 24) {
-							nonF16NzLines++;
+					if (fmt == 65) {
+						if (pid <= 20 || fmt65Lines < 10) {
+							if (fmt65Lines < 10) fmt65Lines++;
+							logIcon = YES;
+						}
+					} else if (nz > 0) {
+						if (pid <= 20 || nonF16NzLines < 32) {
+							if (nonF16NzLines < 32) nonF16NzLines++;
 							logIcon = YES;
 						}
 						if (fmt == 90 && nzDump90 < 2) { nzDump90++; dumpDraws = YES; }
+						if (fmt == 80 && nzDump80 < 2) { nzDump80++; dumpDraws = YES; }
 						if (fmt == 10 && nzDump10 < 2) { nzDump10++; dumpDraws = YES; }
 					} else {
+						if (pid <= 20) logIcon = YES;
 						if (fmt == 90 && zeroFmt90 < 3) { zeroFmt90++; logIcon = YES; }
 						if (fmt == 80 && zeroFmt80 < 3) { zeroFmt80++; logIcon = YES; }
 						if (fmt == 10 && zeroFmt10 < 3) { zeroFmt10++; logIcon = YES; }
-						if (fmt == 90 && zeroDump90 < 1) { zeroDump90++; dumpDraws = YES; }
-						if (fmt == 10 && zeroDump10 < 1) { zeroDump10++; dumpDraws = YES; }
+						if (pid == 11 || pid == 12 || pid == 13) { dumpDraws = YES; tag = "EARLY"; }
+						else if (fmt == 80 && zeroDump80 < 2) { zeroDump80++; dumpDraws = YES; }
+						else if (fmt == 90 && zeroDump90 < 1) { zeroDump90++; dumpDraws = YES; }
+						else if (fmt == 10 && zeroDump10 < 1) { zeroDump10++; dumpDraws = YES; }
 					}
 					if (logIcon) {
 						if (bpp == 1) {
-							hm_print("diag-icon: id=%d %ux%u fmt=%u orig=%u load=%d a1=%d a2=%d nd=%lu nz=%u min=%u max=%u p4=%u p32=%u p64=%u\n",
-								 pid, w, h, fmt, origin, loadAct, att1Fmt, att2Fmt, (unsigned long)[draws count], nz, minv, maxv, p4, p32, p64);
+							hm_print("diag-icon: id=%d %ux%u fmt=%u orig=%u load=%d a1=%d a2=%d nd=%lu nz=%u min=%u max=%u p4=%u p32=%u p64=%u%s\n",
+								 pid, w, h, fmt, origin, loadAct, att1Fmt, att2Fmt, (unsigned long)[draws count], nz, minv, maxv, p4, p32, p64, a2s);
 						} else {
-							hm_print("diag-icon: id=%d %ux%u fmt=%u orig=%u load=%d a1=%d a2=%d nd=%lu nz=%u p4=%08x p32=%08x p64=%08x\n",
-								 pid, w, h, fmt, origin, loadAct, att1Fmt, att2Fmt, (unsigned long)[draws count], nz, p4, p32, p64);
+							hm_print("diag-icon: id=%d %ux%u fmt=%u orig=%u load=%d a1=%d a2=%d nd=%lu nz=%u p4=%08x p32=%08x p64=%08x%s\n",
+								 pid, w, h, fmt, origin, loadAct, att1Fmt, att2Fmt, (unsigned long)[draws count], nz, p4, p32, p64, a2s);
 						}
 					}
 					if (dumpDraws) {
-						for (NSUInteger di = 0; di < [draws count]; di++) {
+						NSUInteger lim = [draws count] < 36 ? [draws count] : 36;
+						for (NSUInteger di = 0; di < lim; di++) {
 							hm_print("diag-draw: [%s id=%d #%u] %s\n", tag, pid, (unsigned)di, [[draws objectAtIndex:di] UTF8String]);
 						}
 					}
@@ -12652,7 +12723,7 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 		hm_check_nocopy_tex_stage("drawFsTex", _fsTextures, _fsHighestTexture, syncOn);
 	}
 	hm_diag_fa16(program, arcturus_engine_program_name(program), _fsBufPtr, _fsOffsets, _fsHighest, _fsTextures, _fsHighestTexture);
-	if (_diagDraws != nil && [_diagDraws count] < 48) {
+	if (_diagDraws != nil && [_diagDraws count] < 40) {
 		const char *fullName = arcturus_engine_program_name(program);
 		const char *plus = fullName != NULL ? strchr(fullName, '+') : NULL;
 		const char *shortName = plus != NULL ? plus + 1 : (fullName != NULL ? fullName : "-");
@@ -12678,12 +12749,12 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 				s0 = hs0; s1 = hs1; fop = hfop; fc = hfc; fo = hfo; coff = hcoff;
 			}
 		}
-		char ghex[49] = "-", fhex[33] = "-", b5h[9] = "-";
+		unsigned bm = (r1 >> 16) & 0x3fffu;
+		unsigned c2w = (r1 >> 15) & 1u;
+		char ghex[49] = "-", fhex[33] = "-", b5h[9] = "-", t0c[20] = "-";
 		uint64_t off0 = _fsHighest > 0 ? _fsOffsets[0] : 0;
-		uint64_t off2 = _fsHighest > 2 ? _fsOffsets[2] : 0;
 		uint64_t off3 = _fsHighest > 3 ? _fsOffsets[3] : 0;
 		uint64_t off5 = _fsHighest > 5 ? _fsOffsets[5] : 0;
-		uint64_t off6 = _fsHighest > 6 ? _fsOffsets[6] : 0;
 		if (_fsHighest > 0 && _fsBufPtr[0] != NULL) {
 			uint64_t l0 = arcturus_engine_buffer_length(_fsBufPtr[0]);
 			const uint8_t *raw0 = (const uint8_t *)arcturus_engine_buffer_contents(_fsBufPtr[0]);
@@ -12704,24 +12775,32 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 				if (raw5 != NULL) hm_hex_preview(b5h, sizeof(b5h), raw5, l5, off5, 4);
 			}
 		}
-		unsigned t0f = 0, t0w = 0, t0h = 0, t0o = 0, t1f = 0;
+		unsigned t0f = 0, t0w = 0, t0h = 0, t0o = 0, t1f = 0, t2f = 0, t3f = 0;
 		if (_fsHighestTexture > 0 && _fsTextures[0] != NULL && _fsTexPtr[0] != NULL) {
 			t0f = (unsigned)[_fsTextures[0] pixelFormat];
 			t0w = arcturus_engine_texture_width(_fsTexPtr[0]);
 			t0h = arcturus_engine_texture_height(_fsTexPtr[0]);
 			t0o = arcturus_engine_texture_origin(_fsTexPtr[0]);
+			uint64_t t0bpr = arcturus_engine_texture_bytes_per_row(_fsTexPtr[0]);
+			unsigned t0bpp = arcturus_engine_texture_bytes_per_pixel(_fsTexPtr[0]);
+			const uint8_t *t0base = (const uint8_t *)arcturus_engine_texture_contents(_fsTexPtr[0]);
+			if (t0o != 3 && t0base != NULL && t0w > 0 && t0h > 0 && t0bpr >= (uint64_t)t0w * t0bpp &&
+			    (t0bpp == 1 || t0bpp == 4 || t0bpp == 8)) {
+				const uint8_t *q = t0base + (uint64_t)(t0h / 2) * t0bpr + (uint64_t)(t0w / 2) * t0bpp;
+				if (t0bpp == 1) snprintf(t0c, sizeof(t0c), "%02x", q[0]);
+				else if (t0bpp == 4) snprintf(t0c, sizeof(t0c), "%02x%02x%02x%02x", q[0], q[1], q[2], q[3]);
+				else snprintf(t0c, sizeof(t0c), "%02x%02x%02x%02x%02x%02x%02x%02x", q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]);
+			}
 		}
-		if (_fsHighestTexture > 1 && _fsTextures[1] != NULL) {
-			t1f = (unsigned)[_fsTextures[1] pixelFormat];
-		}
+		if (_fsHighestTexture > 1 && _fsTextures[1] != NULL) t1f = (unsigned)[_fsTextures[1] pixelFormat];
+		if (_fsHighestTexture > 2 && _fsTextures[2] != NULL) t2f = (unsigned)[_fsTextures[2] pixelFormat];
+		if (_fsHighestTexture > 3 && _fsTextures[3] != NULL) t3f = (unsigned)[_fsTextures[3] pixelFormat];
 		NSString *rec = [NSString stringWithFormat:
-			@"prog=%s v=%u i=%u ix=%d r0=%08x r1=%08x f=%08x d=%08x op=%d/%d/%d fc=%d fo=%d coff=%d offs=%llu/%llu/%llu/%llu/%llu b5=%llu:%s t0=%u:%ux%u:%u t1=%u g=%s fb=%s",
+			@"prog=%s v=%u i=%u ix=%d r0=%08x r1=%08x bm=%u c2=%u f=%08x d=%08x op=%d/%d/%d fc=%d fo=%d coff=%d b5=%llu:%s t0=%u:%ux%u:%u(%s) t1=%u t2=%u t3=%u g=%s fb=%s",
 			shortName, (unsigned)count, (unsigned)instances, indexBuffer != nil ? 1 : 0,
-			r0, r1, ff, dd, s0, s1, fop, fc, fo, coff,
-			(unsigned long long)off0, (unsigned long long)off2, (unsigned long long)off3,
-			(unsigned long long)off5, (unsigned long long)off6,
+			r0, r1, bm, c2w, ff, dd, s0, s1, fop, fc, fo, coff,
 			(unsigned long long)b5len, b5h,
-			t0f, t0w, t0h, t0o, t1f, ghex, fhex];
+			t0f, t0w, t0h, t0o, t0c, t1f, t2f, t3f, ghex, fhex];
 		[_diagDraws addObject:rec];
 	}
 	hm_geom(arcturus_engine_program_name(program), _vsBufPtr, _vsOffsets, _vsHighest, (unsigned)count, (unsigned)instances, (unsigned)baseInstance, &_pass);
