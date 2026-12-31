@@ -560,6 +560,8 @@ scenario_copy(void)
 	CFRelease(answer);
 	answer = (const struct test_cf *)method(the_client, sel, (id)(void *)CFSTR("DisplayBrightnessAuto"));
 	CHECK(answer == kCFBooleanTrue, "the switch");
+	answer = (const struct test_cf *)method(the_client, sel, (id)(void *)CFSTR("CBBrightnessControlAvailable"));
+	CHECK(answer == kCFBooleanTrue, "CBBrightnessControlAvailable should be true");
 	their_copies = 0;
 	answer = (const struct test_cf *)method(the_client, sel, (id)(void *)CFSTR("DisplayNightShift"));
 	CHECK(their_copies == 1 && answer != NULL && answer->number == 0.25, "another key not CoreBrightness's");
