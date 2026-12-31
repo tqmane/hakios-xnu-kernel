@@ -594,6 +594,9 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	void (^_deallocator)(void *, NSUInteger);
 	void *_callerBytes;
 	NSUInteger _callerLength;
+	uint8_t *_callerSnap;
+	uint64_t _noCopyGen;
+	pthread_mutex_t _noCopyLock;
 	BOOL _isNoCopy;
 }
 - (instancetype)initWithHakiosDevice:(ArcturusDevice *)device length:(NSUInteger)length;
@@ -603,6 +606,11 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 - (BOOL)hakiosIsNoCopy;
 - (void *)hakiosCallerBytes;
 - (NSUInteger)hakiosCallerLength;
+- (uint64_t)hakiosNoCopyGen;
+- (BOOL)hakiosSyncNoCopyIn:(const char *)why;
+- (BOOL)hakiosSyncNoCopyOut:(const char *)why;
+- (void)hakiosWriteBackFromRows:(const uint8_t *)rows width:(unsigned)width height:(unsigned)height bpp:(unsigned)bpp
+		   srcBytesPerRow:(uint64_t)srcBpr dstOffset:(NSUInteger)dstOffset dstBytesPerRow:(NSUInteger)dstBpr;
 - (arcturus_engine_buffer *)hakiosBuffer;
 - (void *)contents;
 @end
@@ -635,6 +643,11 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	arcturus_engine_texture *_turnedSurface; /* a framebuffer with a rotation: the surface itself, upright, that _texture is turned into */
 	unsigned _turn;                     /* ... by this a6xx_rotation (the 2D engine's, probe "2D rotation") */
 	ArcturusTexture *_parent;        /* a view: _texture is the parent's and is freed with it, not with the view... */
+	ArcturusBuffer *_parentBuffer;   /* a texture made over a buffer (or copied from unaligned buffer rows) */
+	NSUInteger _bufferOffset;
+	NSUInteger _bufferBytesPerRow;
+	uint64_t _syncedNoCopyGen;
+	BOOL _bufferCopy;                /* YES when unaligned buffer rows forced an independent texture copy */
 	BOOL _ownsView;                     /* ...unless the view names a level or slices of it: then _texture is the core's
 	                                     * own view of the parent's memory (Texture::view), and is the view's to free */
 	NSUInteger _parentLevel, _parentSlice;
@@ -659,6 +672,11 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 - (void)hakiosTurnInto:(arcturus_engine_cb *)cb;
 - (void)hakiosSetTurned:(arcturus_engine_texture *)surface rotation:(unsigned)rotation;
 - (void)hakiosWriteBackShadow;
+- (void)hakiosSetParentBuffer:(ArcturusBuffer *)buffer offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bytesPerRow isCopy:(BOOL)isCopy;
+- (ArcturusBuffer *)hakiosParentBuffer;
+- (BOOL)hakiosIsBufferCopy;
+- (void)hakiosSyncBufferCopyIn:(const char *)why;
+- (void)hakiosSyncBufferCopyOut;
 static void hm_fps_shadow(BOOL in, double seconds);   /* metal_fps's count of the copies below */
 static void hm_fps_encoded(double seconds, BOOL held);   /* metal_fps: a buffer's making to its commit */
 static BOOL hm_timeline_on(void);   /* metal_fps=timeline */
@@ -2141,6 +2159,8 @@ HM_REFUSES_OUT_LOUD
 	NSMutableArray *_signals, *_waits;       /* { ArcturusEvent, value }: applied at completion / met before the GPU sees it */
 	dispatch_semaphore_t _sent;              /* a held commit: signalled once it has reached the GPU */
 	NSMutableArray *_turned;                 /* ArcturusTexture: turned framebuffers drawn here, copied into their surfaces at commit */
+	NSMutableArray *_noCopyWriteBacks;       /* ArcturusBuffer or _bufferCopy ArcturusTexture written by this command buffer */
+	NSMutableArray *_diagOutTargets;         /* metal_diag_icon=1: @[ @(passId), ArcturusTexture ] */
 	NSMutableArray *_arenas;                 /* ArcturusBuffer: the arenas its encoders' small bytes are in (hm_arena_*) */
 	NSUInteger _arenaUsed;                   /* ...of the last of them */
 	struct hm_canary *_canary;               /* metal_canary: the draws' buffer bytes, fingerprinted at commit (hm_canary_*) */
@@ -2152,6 +2172,8 @@ HM_REFUSES_OUT_LOUD
 - (void)hakiosCanaryNote:(id)buffer offset:(uint64_t)offset stage:(unsigned)stage index:(unsigned)index;
 - (ArcturusBuffer *)hakiosArenaBytes:(const void *)bytes length:(NSUInteger)length offset:(NSUInteger *)offset;
 - (void)hakiosTurnAtCommit:(id)texture;
+- (void)hakiosNoteNoCopyWriteBack:(id)obj;
+- (void)hakiosNoteDiagOutTarget:(ArcturusTexture *)texture passId:(int)passId;
 - (arcturus_engine_cb *)hakiosCommandBuffer;
 - (double)hakiosCreatedAt;
 @end
@@ -5810,6 +5832,7 @@ HM_REFUSES_OUT_LOUD
 	if (self == nil) {
 		return nil;
 	}
+	pthread_mutex_init(&_noCopyLock, NULL);
 	_buffer = zero ? arcturus_engine_buffer_new([device hakiosDevice], length) : arcturus_engine_buffer_new_unzeroed([device hakiosDevice], length);
 	if (_buffer == NULL) {
 		hm_print("refused: a buffer of %lu bytes: %s\n", (unsigned long)length, arcturus_engine_error());
@@ -5825,6 +5848,9 @@ HM_REFUSES_OUT_LOUD
 	if (_buffer != NULL) {
 		arcturus_engine_buffer_free(_buffer);   /* a command buffer still using it keeps its own reference */
 	}
+	free(_callerSnap);
+	_callerSnap = NULL;
+	pthread_mutex_destroy(&_noCopyLock);
 	if (_deallocator != nil) {
 		_deallocator(_callerBytes, _callerLength);
 		[_deallocator release];
@@ -5845,11 +5871,121 @@ HM_REFUSES_OUT_LOUD
 	_isNoCopy = YES;
 	_callerBytes = bytes;
 	_callerLength = length;
+	pthread_mutex_lock(&_noCopyLock);
+	free(_callerSnap);
+	_callerSnap = NULL;
+	if (bytes != NULL && length > 0 && length <= (16u << 20)) {
+		_callerSnap = malloc(length);
+		if (_callerSnap != NULL) memcpy(_callerSnap, bytes, length);
+	}
+	pthread_mutex_unlock(&_noCopyLock);
 }
 
 - (BOOL)hakiosIsNoCopy { return _isNoCopy; }
 - (void *)hakiosCallerBytes { return _callerBytes; }
 - (NSUInteger)hakiosCallerLength { return _callerLength; }
+- (uint64_t)hakiosNoCopyGen { return __atomic_load_n(&_noCopyGen, __ATOMIC_ACQUIRE); }
+
+- (BOOL)hakiosSyncNoCopyIn:(const char *)why
+{
+	if (!_isNoCopy || _callerBytes == NULL || _callerSnap == NULL || _callerLength == 0 || _buffer == NULL) return NO;
+	uint64_t gpuLen = arcturus_engine_buffer_length(_buffer);
+	uint8_t *gpu = (uint8_t *)arcturus_engine_buffer_contents(_buffer);
+	if (gpu == NULL || gpuLen < _callerLength) return NO;
+	BOOL changed = NO;
+	pthread_mutex_lock(&_noCopyLock);
+	if (_callerSnap != NULL && memcmp(_callerBytes, _callerSnap, _callerLength) != 0) {
+		const uint8_t *caller = (const uint8_t *)_callerBytes;
+		changed = YES;
+		for (size_t i = 0; i < _callerLength; i++) {
+			if (caller[i] != _callerSnap[i]) {
+				gpu[i] = caller[i];
+				_callerSnap[i] = caller[i];
+			}
+		}
+		__atomic_add_fetch(&_noCopyGen, 1, __ATOMIC_RELEASE);
+		if (hm_diag_icon_on() && hm_is_iconservices()) {
+			static int logged;
+			if (__sync_fetch_and_add(&logged, 1) < 48) {
+				char head[33];
+				hm_hex_preview(head, sizeof(head), gpu, _callerLength, 0, 16);
+				hm_print("diag-nocopy: IN-SYNC why=%s len=%lu head=%s\n", why != NULL ? why : "-", (unsigned long)_callerLength, head);
+			}
+		}
+	}
+	pthread_mutex_unlock(&_noCopyLock);
+	return changed;
+}
+
+- (BOOL)hakiosSyncNoCopyOut:(const char *)why
+{
+	if (!_isNoCopy || _callerBytes == NULL || _callerSnap == NULL || _callerLength == 0 || _buffer == NULL) return NO;
+	uint64_t gpuLen = arcturus_engine_buffer_length(_buffer);
+	const uint8_t *gpu = (const uint8_t *)arcturus_engine_buffer_contents(_buffer);
+	if (gpu == NULL || gpuLen < _callerLength) return NO;
+	BOOL changed = NO;
+	pthread_mutex_lock(&_noCopyLock);
+	if (_callerSnap != NULL && memcmp(gpu, _callerSnap, _callerLength) != 0) {
+		uint8_t *caller = (uint8_t *)_callerBytes;
+		changed = YES;
+		for (size_t i = 0; i < _callerLength; i++) {
+			if (gpu[i] != _callerSnap[i]) {
+				caller[i] = gpu[i];
+				_callerSnap[i] = gpu[i];
+			}
+		}
+		__atomic_add_fetch(&_noCopyGen, 1, __ATOMIC_RELEASE);
+		if (hm_diag_icon_on() && hm_is_iconservices()) {
+			static int logged;
+			if (__sync_fetch_and_add(&logged, 1) < 48) {
+				char head[33];
+				hm_hex_preview(head, sizeof(head), gpu, _callerLength, 0, 16);
+				hm_print("diag-nocopy: OUT-SYNC why=%s len=%lu head=%s\n", why != NULL ? why : "-", (unsigned long)_callerLength, head);
+			}
+		}
+	}
+	pthread_mutex_unlock(&_noCopyLock);
+	return changed;
+}
+
+- (void)hakiosWriteBackFromRows:(const uint8_t *)rows width:(unsigned)width height:(unsigned)height bpp:(unsigned)bpp
+		   srcBytesPerRow:(uint64_t)srcBpr dstOffset:(NSUInteger)dstOffset dstBytesPerRow:(NSUInteger)dstBpr
+{
+	if (rows == NULL || _buffer == NULL || bpp == 0) return;
+	uint64_t gpuLen = arcturus_engine_buffer_length(_buffer);
+	uint8_t *gpu = (uint8_t *)arcturus_engine_buffer_contents(_buffer);
+	if (gpu == NULL) return;
+	uint64_t rowBytes = (uint64_t)width * bpp;
+	if (rowBytes > dstBpr || rowBytes > srcBpr) return;
+	pthread_mutex_lock(&_noCopyLock);
+	BOOL changed = NO;
+	for (unsigned y = 0; y < height; y++) {
+		uint64_t off = (uint64_t)dstOffset + (uint64_t)y * dstBpr;
+		if (off >= gpuLen || rowBytes > gpuLen - off) break;
+		const uint8_t *src = rows + (uint64_t)y * srcBpr;
+		if (memcmp(gpu + off, src, (size_t)rowBytes) != 0) {
+			memcpy(gpu + off, src, (size_t)rowBytes);
+			changed = YES;
+		}
+		if (_isNoCopy && _callerBytes != NULL && off < _callerLength && rowBytes <= _callerLength - off) {
+			memcpy((uint8_t *)_callerBytes + off, src, (size_t)rowBytes);
+			if (_callerSnap != NULL) memcpy(_callerSnap + off, src, (size_t)rowBytes);
+		}
+	}
+	if (changed && _isNoCopy) {
+		__atomic_add_fetch(&_noCopyGen, 1, __ATOMIC_RELEASE);
+		if (hm_diag_icon_on() && hm_is_iconservices()) {
+			static int logged;
+			if (__sync_fetch_and_add(&logged, 1) < 48) {
+				char head[33];
+				hm_hex_preview(head, sizeof(head), gpu, gpuLen, dstOffset, 16);
+				hm_print("diag-nocopy: OUT-SYNC why=bufCopy off=%lu len=%llu head=%s\n",
+					 (unsigned long)dstOffset, (unsigned long long)(height * dstBpr), head);
+			}
+		}
+	}
+	pthread_mutex_unlock(&_noCopyLock);
+}
 
 - (arcturus_engine_buffer *)hakiosBuffer { return _buffer; }
 
@@ -5895,10 +6031,14 @@ HM_REFUSES_OUT_LOUD
 {
 	MTLTextureUsage usage;
 	arcturus_engine_texture *texture;
+	BOOL isCopy = NO;
 
 	if (descriptor == nil || ![descriptor isKindOfClass:[MTLTextureDescriptor class]]) {
 		hm_refusal(self, _cmd, "was given no MTLTextureDescriptor; it returns nil");
 		return nil;
+	}
+	if (hm_nocopy_sync_on() && _isNoCopy) {
+		[self hakiosSyncNoCopyIn:"newTex"];
 	}
 	usage = [descriptor usage] == MTLTextureUsageUnknown ? (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)
 							      : [descriptor usage];
@@ -5909,6 +6049,7 @@ HM_REFUSES_OUT_LOUD
 	if (texture == NULL && (bytesPerRow % 64 != 0 || offset % 64 != 0)) {
 		const uint8_t *from = (const uint8_t *)arcturus_engine_buffer_contents(_buffer) + offset;
 
+		isCopy = YES;
 		HM_ONCE("a texture over a buffer's rows of %lu bytes from %lu, which the GPU cannot take as they lie, is a copy of them, "
 			"made now\n", (unsigned long)bytesPerRow, (unsigned long)offset);
 		texture = arcturus_engine_texture_new_levels([_device hakiosDevice], (unsigned)[descriptor textureType], (unsigned)[descriptor pixelFormat],
@@ -5928,7 +6069,23 @@ HM_REFUSES_OUT_LOUD
 			 (unsigned long)bytesPerRow, (unsigned long)offset, arcturus_engine_error());
 		return nil;
 	}
-	return [[ArcturusTexture alloc] initWithHakiosDevice:_device texture:texture descriptor:descriptor usage:usage];
+	{
+		ArcturusTexture *tex = [[ArcturusTexture alloc] initWithHakiosDevice:_device texture:texture descriptor:descriptor usage:usage];
+		if (tex != nil) {
+			[tex hakiosSetParentBuffer:self offset:offset bytesPerRow:bytesPerRow isCopy:isCopy];
+		}
+		if (hm_diag_icon_on() && hm_is_iconservices()) {
+			static int logged;
+			if (__sync_fetch_and_add(&logged, 1) < 48) {
+				hm_print("diag-bufview: newTex %lux%lu fmt=%lu off=%lu bpr=%lu isNoCopy=%d isCopy=%d bufLen=%lu\n",
+					 (unsigned long)[descriptor width], (unsigned long)[descriptor height],
+					 (unsigned long)[descriptor pixelFormat], (unsigned long)offset,
+					 (unsigned long)bytesPerRow, _isNoCopy ? 1 : 0, isCopy ? 1 : 0,
+					 (unsigned long)[self length]);
+			}
+		}
+		return tex;
+	}
 }
 
 /* the SPI form QuartzCore sends: the image size beside the rows, which a single 2D level does not need */
@@ -6014,6 +6171,7 @@ HM_REFUSES_OUT_LOUD
 	if (_turnedSurface != NULL) {
 		arcturus_engine_texture_free(_turnedSurface);
 	}
+	[_parentBuffer release];
 	[_parent release];
 	if (_deallocator != nil) {
 		_deallocator(_deallocBytes, _deallocLength);
@@ -6104,9 +6262,71 @@ HM_REFUSES_OUT_LOUD
 - (NSUInteger)parentRelativeLevel   { return _parentLevel; }
 - (NSUInteger)parentRelativeSlice   { return _parentSlice; }
 - (id)rootResource                  { return self; }
-- (id)buffer                        { return nil; }   /* not a view of an MTLBuffer either: the memory is the texture's own */
-- (NSUInteger)bufferOffset          { return 0; }
+- (id)buffer                        { return [self hakiosParentBuffer]; }
+- (NSUInteger)bufferOffset          { return _parentBuffer != nil ? _bufferOffset : (_parent != nil ? [_parent bufferOffset] : 0); }
 - (NSUInteger)bufferBytesPerRow     { return (NSUInteger)arcturus_engine_texture_bytes_per_row(_texture); }   /* the GPU's pitch */
+
+- (void)hakiosSetParentBuffer:(ArcturusBuffer *)buffer offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bytesPerRow isCopy:(BOOL)isCopy
+{
+	[buffer retain];
+	[_parentBuffer release];
+	_parentBuffer = buffer;
+	_bufferOffset = offset;
+	_bufferBytesPerRow = bytesPerRow;
+	_bufferCopy = isCopy;
+	_syncedNoCopyGen = buffer != nil ? [buffer hakiosNoCopyGen] : 0;
+}
+
+- (ArcturusBuffer *)hakiosParentBuffer
+{
+	return _parentBuffer != nil ? _parentBuffer : (_parent != nil ? [_parent hakiosParentBuffer] : nil);
+}
+
+- (BOOL)hakiosIsBufferCopy
+{
+	return _bufferCopy || (_parent != nil && [_parent hakiosIsBufferCopy]);
+}
+
+- (void)hakiosSyncBufferCopyIn:(const char *)why
+{
+	ArcturusTexture *root = self;
+	while (root->_parentBuffer == nil && root->_parent != nil) root = root->_parent;
+	ArcturusBuffer *pb = root->_parentBuffer;
+	if (!root->_bufferCopy || pb == nil || ![pb hakiosIsNoCopy]) return;
+	[pb hakiosSyncNoCopyIn:why];
+	uint64_t gen = [pb hakiosNoCopyGen];
+	if (gen != root->_syncedNoCopyGen) {
+		const uint8_t *base = (const uint8_t *)arcturus_engine_buffer_contents([pb hakiosBuffer]);
+		unsigned w = arcturus_engine_texture_width(root->_texture);
+		unsigned h = arcturus_engine_texture_height(root->_texture);
+		if (base != NULL && arcturus_engine_buffer_holds_region([pb hakiosBuffer], (uint64_t)root->_bufferOffset, root->_texture, w, h, 0,
+									(uint64_t)root->_bufferBytesPerRow, 0) == 0) {
+			(void)arcturus_engine_texture_replace(root->_texture, 0, 0, w, h, base + root->_bufferOffset, (uint64_t)root->_bufferBytesPerRow);
+		}
+		root->_syncedNoCopyGen = gen;
+	}
+}
+
+- (void)hakiosSyncBufferCopyOut
+{
+	ArcturusTexture *root = self;
+	while (root->_parentBuffer == nil && root->_parent != nil) root = root->_parent;
+	ArcturusBuffer *pb = root->_parentBuffer;
+	if (!root->_bufferCopy || pb == nil || root->_texture == NULL) return;
+	unsigned w = arcturus_engine_texture_width(root->_texture);
+	unsigned h = arcturus_engine_texture_height(root->_texture);
+	unsigned bpp = arcturus_engine_texture_bytes_per_pixel(root->_texture);
+	uint64_t srcBpr = (uint64_t)w * bpp;
+	if (bpp == 0 || h == 0 || srcBpr > (16u << 20) / h) return;
+	uint8_t *tmp = malloc((size_t)(srcBpr * h));
+	if (tmp == NULL) return;
+	if (arcturus_engine_texture_read(root->_texture, 0, 0, w, h, tmp, srcBpr) == 0) {
+		[pb hakiosWriteBackFromRows:tmp width:w height:h bpp:bpp srcBytesPerRow:srcBpr
+				  dstOffset:root->_bufferOffset dstBytesPerRow:root->_bufferBytesPerRow];
+		root->_syncedNoCopyGen = [pb hakiosNoCopyGen];
+	}
+	free(tmp);
+}
 - (IOSurfaceRef)iosurface           { return _iosurface; }
 - (NSUInteger)iosurfacePlane        { return _iosurfacePlane; }
 /* A surface whose rows the GPU cannot take as they lie (a pitch that is not a multiple of 64 bytes: a client that chose
@@ -6365,6 +6585,11 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 		return nil;
 	}
 	view->_parent = [self retain];
+	view->_parentBuffer = [_parentBuffer retain];
+	view->_bufferOffset = _bufferOffset;
+	view->_bufferBytesPerRow = _bufferBytesPerRow;
+	view->_syncedNoCopyGen = _syncedNoCopyGen;
+	view->_bufferCopy = _bufferCopy;
 	view->_device = [_device retain];
 	view->_texture = own != NULL ? own : _texture;
 	view->_ownsView = own != NULL;
@@ -6378,6 +6603,16 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	if (_iosurface != NULL) {
 		view->_iosurface = (IOSurfaceRef)CFRetain(_iosurface);
 		view->_iosurfacePlane = _iosurfacePlane;
+	}
+	if (hm_diag_icon_on() && hm_is_iconservices()) {
+		static int logged;
+		if (__sync_fetch_and_add(&logged, 1) < 48) {
+			ArcturusBuffer *pb = [view hakiosParentBuffer];
+			hm_print("diag-bufview: view %lux%lu srcFmt=%lu -> dstFmt=%lu hasBuf=%d noCopy=%d\n",
+				 (unsigned long)[view width], (unsigned long)[view height],
+				 (unsigned long)[self pixelFormat], (unsigned long)pixelFormat,
+				 pb != nil ? 1 : 0, (pb != nil && [pb hakiosIsNoCopy]) ? 1 : 0);
+		}
 	}
 	return view;
 }
@@ -7317,6 +7552,8 @@ hm_touch_lat_on(void)
 	[_completed release];
 	[_signals release];
 	[_turned release];
+	[_noCopyWriteBacks release];
+	[_diagOutTargets release];
 	[_waits release];
 	if (_sent != NULL) {
 		dispatch_release(_sent);
@@ -7742,6 +7979,67 @@ hm_shadow_target(id t, id<MTLCommandBuffer> cb)
  * as much as an attachment is, and a resolve into a surface of rows the GPU cannot take where they lie went into the
  * copy and never back into the surface.
  */
+- (void)hakiosNoteNoCopyWriteBack:(id)obj
+{
+	if (obj == nil) return;
+	@synchronized (self) {
+		if (_noCopyWriteBacks == nil) _noCopyWriteBacks = [[NSMutableArray alloc] init];
+		if (![_noCopyWriteBacks containsObject:obj]) [_noCopyWriteBacks addObject:obj];
+	}
+}
+
+- (void)hakiosNoteDiagOutTarget:(ArcturusTexture *)texture passId:(int)passId
+{
+	if (texture == nil) return;
+	@synchronized (self) {
+		if (_diagOutTargets == nil) _diagOutTargets = [[NSMutableArray alloc] init];
+		[_diagOutTargets addObject:@[ @(passId), texture ]];
+	}
+}
+
+static float
+hm_f16_to_f32(uint16_t h)
+{
+	uint32_t s = (uint32_t)(h >> 15) << 31;
+	uint32_t e = (h >> 10) & 0x1fu;
+	uint32_t m = h & 0x3ffu;
+	uint32_t u;
+	if (e == 0) {
+		if (m == 0) {
+			u = s;
+		} else {
+			e = 127 - 14;
+			while ((m & 0x400u) == 0) { m <<= 1; e--; }
+			m &= 0x3ffu;
+			u = s | (e << 23) | (m << 13);
+		}
+	} else if (e == 31) {
+		u = s | 0x7f800000u | (m << 13);
+	} else {
+		u = s | ((e + (127 - 15)) << 23) | (m << 13);
+	}
+	float f;
+	memcpy(&f, &u, sizeof(f));
+	return f;
+}
+
+static void
+hm_nocopy_target(id t, MTLLoadAction load, id<MTLCommandBuffer> cb)
+{
+	if (!hm_nocopy_sync_on() || t == nil || ![t isKindOfClass:[ArcturusTexture class]]) return;
+	ArcturusTexture *tex = (ArcturusTexture *)t;
+	ArcturusBuffer *pb = [tex hakiosParentBuffer];
+	if (pb == nil || ![pb hakiosIsNoCopy]) return;
+	if (load == MTLLoadActionLoad) {
+		if ([tex hakiosIsBufferCopy]) {
+			[tex hakiosSyncBufferCopyIn:"rpLoad"];
+		} else {
+			[pb hakiosSyncNoCopyIn:"rpLoad"];
+		}
+	}
+	[(ArcturusCommandBuffer *)cb hakiosNoteNoCopyWriteBack:([tex hakiosIsBufferCopy] ? (id)tex : (id)pb)];
+}
+
 static void
 hm_shadow_targets(MTLRenderPassDescriptor *d, id<MTLCommandBuffer> cb)
 {
@@ -7750,9 +8048,11 @@ hm_shadow_targets(MTLRenderPassDescriptor *d, id<MTLCommandBuffer> cb)
 		MTLStoreAction a = [c storeAction];
 
 		hm_shadow_target([c texture], cb);
+		hm_nocopy_target([c texture], [c loadAction], cb);
 		if ([c texture] != nil && [c resolveTexture] != nil &&
 		    (a == MTLStoreActionMultisampleResolve || a == MTLStoreActionStoreAndMultisampleResolve || a == MTLStoreActionUnknown)) {
 			hm_shadow_target([c resolveTexture], cb);
+			hm_nocopy_target([c resolveTexture], MTLLoadActionDontCare, cb);
 		}
 	}
 }
@@ -7776,6 +8076,29 @@ hm_shadow_targets(MTLRenderPassDescriptor *d, id<MTLCommandBuffer> cb)
 													     colorTexture:texture] autorelease];
 
 		hm_shadow_targets(descriptor, (id<MTLCommandBuffer>)self);
+		if (hm_diag_icon_on() && hm_is_iconservices()) {
+			static int passSeq;
+			MTLRenderPassColorAttachmentDescriptor *c0 = [[descriptor colorAttachments] objectAtIndexedSubscript:0];
+			id t0 = c0 != nil ? [c0 texture] : nil;
+			if (t0 != nil && [t0 isKindOfClass:[ArcturusTexture class]]) {
+				NSUInteger w = [t0 width], h = [t0 height];
+				if (w >= 120 && w <= 136 && h >= 120 && h <= 136) {
+					int pid = __sync_fetch_and_add(&passSeq, 1);
+					if (pid < 16) {
+						MTLRenderPassColorAttachmentDescriptor *c1 = [[descriptor colorAttachments] objectAtIndexedSubscript:1];
+						MTLRenderPassColorAttachmentDescriptor *c2 = [[descriptor colorAttachments] objectAtIndexedSubscript:2];
+						ArcturusBuffer *pb0 = [(ArcturusTexture *)t0 hakiosParentBuffer];
+						hm_print("diag-pass: id=%d att0=%lux%lu fmt=%lu load=%lu store=%lu noCopy=%d att1=%lu att2=%lu\n",
+							 pid, (unsigned long)w, (unsigned long)h, (unsigned long)[t0 pixelFormat],
+							 (unsigned long)[c0 loadAction], (unsigned long)[c0 storeAction],
+							 (pb0 != nil && [pb0 hakiosIsNoCopy]) ? 1 : 0,
+							 (unsigned long)(c1 != nil && [c1 texture] != nil ? [[c1 texture] pixelFormat] : 0),
+							 (unsigned long)(c2 != nil && [c2 texture] != nil ? [[c2 texture] pixelFormat] : 0));
+						[self hakiosNoteDiagOutTarget:(ArcturusTexture *)t0 passId:pid];
+					}
+				}
+			}
+		}
 
 		[encoder hakiosTakeResolves:descriptor];   /* hm_read_render_pass judged them */
 		return encoder;
@@ -9064,6 +9387,108 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 	if (_canaryCount != 0) [self hakiosCanaryCheck];
 
 	[self error];   /* built now, on the completing thread, so that a handler reading -error gets the sentence */
+	{
+		NSArray *writeBacks = nil;
+		NSArray *diagOuts = nil;
+		@synchronized (self) {
+			writeBacks = _noCopyWriteBacks;
+			_noCopyWriteBacks = nil;
+			diagOuts = _diagOutTargets;
+			_diagOutTargets = nil;
+		}
+		for (id obj in writeBacks) {
+			if ([obj isKindOfClass:[ArcturusBuffer class]]) {
+				[(ArcturusBuffer *)obj hakiosSyncNoCopyOut:"cbDone"];
+			} else if ([obj isKindOfClass:[ArcturusTexture class]]) {
+				[(ArcturusTexture *)obj hakiosSyncBufferCopyOut];
+			}
+		}
+		[writeBacks release];
+		if (hm_diag_icon_on() && hm_is_iconservices()) {
+			for (NSArray *entry in diagOuts) {
+				int pid = [[entry objectAtIndex:0] intValue];
+				ArcturusTexture *tex = [entry objectAtIndex:1];
+				arcturus_engine_texture *at = [tex hakiosTexture];
+				if (at == NULL) continue;
+				unsigned origin = arcturus_engine_texture_origin(at);
+				unsigned fmt = arcturus_engine_texture_format(at);
+				unsigned w = arcturus_engine_texture_width(at);
+				unsigned h = arcturus_engine_texture_height(at);
+				uint64_t bpr = arcturus_engine_texture_bytes_per_row(at);
+				unsigned bpp = arcturus_engine_texture_bytes_per_pixel(at);
+				const uint8_t *base = (const uint8_t *)arcturus_engine_texture_contents(at);
+				if (origin == 3 || base == NULL || bpr < (uint64_t)w * bpp) {
+					hm_print("diag-outpix: id=%d %ux%u fmt=%u origin=%u (unreadable)\n", pid, w, h, fmt, origin);
+					continue;
+				}
+				if (fmt == MTLPixelFormatRGBA16Float && bpp == 8) {
+					unsigned nz = 0;
+					float maxRGB = 0.0f;
+					for (unsigned y = 0; y < h; y++) {
+						const uint16_t *row = (const uint16_t *)(base + (uint64_t)y * bpr);
+						for (unsigned x = 0; x < w; x++) {
+							float r = hm_f16_to_f32(row[x * 4 + 0]);
+							float g = hm_f16_to_f32(row[x * 4 + 1]);
+							float b = hm_f16_to_f32(row[x * 4 + 2]);
+							float a = hm_f16_to_f32(row[x * 4 + 3]);
+							if (r != 0.0f || g != 0.0f || b != 0.0f || a != 0.0f) nz++;
+							if (r > maxRGB) maxRGB = r;
+							if (g > maxRGB) maxRGB = g;
+							if (b > maxRGB) maxRGB = b;
+						}
+					}
+					const unsigned pts[4][2] = { {4,4}, {32,32}, {64,64}, {96,40} };
+					char sbuf[256];
+					size_t off = 0;
+					for (int p = 0; p < 4 && off < sizeof(sbuf); p++) {
+						unsigned px = pts[p][0] < w ? pts[p][0] : w - 1;
+						unsigned py = pts[p][1] < h ? pts[p][1] : h - 1;
+						const uint16_t *q = (const uint16_t *)(base + (uint64_t)py * bpr) + px * 4;
+						off += (size_t)snprintf(sbuf + off, sizeof(sbuf) - off, " (%u,%u)=%.2f,%.2f,%.2f,%.2f",
+									px, py, hm_f16_to_f32(q[0]), hm_f16_to_f32(q[1]),
+									hm_f16_to_f32(q[2]), hm_f16_to_f32(q[3]));
+					}
+					hm_print("diag-outpix: id=%d %ux%u fmt=%u origin=%u nz=%u maxRGB=%.2f%s\n",
+						 pid, w, h, fmt, origin, nz, maxRGB, sbuf);
+				} else if (bpp == 1) {
+					unsigned nz = 0, minv = 255, maxv = 0;
+					for (unsigned y = 0; y < h; y++) {
+						const uint8_t *row = base + (uint64_t)y * bpr;
+						for (unsigned x = 0; x < w; x++) {
+							unsigned v = row[x];
+							if (v) nz++;
+							if (v < minv) minv = v;
+							if (v > maxv) maxv = v;
+						}
+					}
+					unsigned x0 = 4 < w ? 4 : w - 1, y0 = 4 < h ? 4 : h - 1;
+					unsigned x1 = 32 < w ? 32 : w - 1, y1 = 32 < h ? 32 : h - 1;
+					unsigned x2 = 64 < w ? 64 : w - 1, y2 = 64 < h ? 64 : h - 1;
+					hm_print("diag-outpix: id=%d %ux%u fmt=%u origin=%u nz=%u min=%u max=%u p4=%u p32=%u p64=%u\n",
+						 pid, w, h, fmt, origin, nz, minv, maxv,
+						 base[y0 * bpr + x0], base[y1 * bpr + x1], base[y2 * bpr + x2]);
+				} else if (bpp == 4) {
+					unsigned nz = 0;
+					for (unsigned y = 0; y < h; y++) {
+						const uint32_t *row = (const uint32_t *)(base + (uint64_t)y * bpr);
+						for (unsigned x = 0; x < w; x++) if (row[x]) nz++;
+					}
+					unsigned x0 = 4 < w ? 4 : w - 1, y0 = 4 < h ? 4 : h - 1;
+					unsigned x1 = 32 < w ? 32 : w - 1, y1 = 32 < h ? 32 : h - 1;
+					unsigned x2 = 64 < w ? 64 : w - 1, y2 = 64 < h ? 64 : h - 1;
+					uint32_t p4, p32, p64;
+					memcpy(&p4, base + y0 * bpr + x0 * 4, 4);
+					memcpy(&p32, base + y1 * bpr + x1 * 4, 4);
+					memcpy(&p64, base + y2 * bpr + x2 * 4, 4);
+					hm_print("diag-outpix: id=%d %ux%u fmt=%u origin=%u nz=%u p4=%08x p32=%08x p64=%08x\n",
+						 pid, w, h, fmt, origin, nz, p4, p32, p64);
+				} else {
+					hm_print("diag-outpix: id=%d %ux%u fmt=%u origin=%u bpp=%u\n", pid, w, h, fmt, origin, bpp);
+				}
+			}
+		}
+		[diagOuts release];
+	}
 	/* the events this buffer signals, now that its work is done: before its handlers, which may read them */
 	for (NSArray *sg in _signals) {
 		[[sg objectAtIndex:0] hakiosSignal:[[sg objectAtIndex:1] unsignedLongLongValue]];
@@ -9332,6 +9757,10 @@ hm_buffer_of(id self, id object, const char *what)
 		arcturus_engine_cb_refuse(cb, "a buffer copy named a buffer that is not this device's");
 		return;
 	}
+	if (hm_nocopy_sync_on()) {
+		if ([(ArcturusBuffer *)source hakiosIsNoCopy]) [(ArcturusBuffer *)source hakiosSyncNoCopyIn:"blitB2B"];
+		if ([(ArcturusBuffer *)destination hakiosIsNoCopy]) [_commandBuffer hakiosNoteNoCopyWriteBack:destination];
+	}
 	if (arcturus_engine_cb_copy(cb, from, sourceOffset, to, destinationOffset, size) != 0) {
 		hm_print("refused: a copy of %lu bytes: %s\n", (unsigned long)size, arcturus_engine_error());   /* the buffer ends in error */
 	}
@@ -9386,6 +9815,20 @@ hm_blit_texture(arcturus_engine_cb *cb, id object, const char *what)
 
 	if (to == NULL) {
 		return;
+	}
+	if (hm_nocopy_sync_on()) {
+		ArcturusBuffer *spb = [(ArcturusTexture *)sourceTexture hakiosParentBuffer];
+		if (spb != nil && [spb hakiosIsNoCopy]) {
+			if ([(ArcturusTexture *)sourceTexture hakiosIsBufferCopy]) {
+				[(ArcturusTexture *)sourceTexture hakiosSyncBufferCopyIn:"blitT2T"];
+			} else {
+				[spb hakiosSyncNoCopyIn:"blitT2T"];
+			}
+		}
+		ArcturusBuffer *dpb = [(ArcturusTexture *)destinationTexture hakiosParentBuffer];
+		if (dpb != nil && [dpb hakiosIsNoCopy]) {
+			[_commandBuffer hakiosNoteNoCopyWriteBack:([(ArcturusTexture *)destinationTexture hakiosIsBufferCopy] ? destinationTexture : (id)dpb)];
+		}
 	}
 	if (sourceSlice != 0 || destinationSlice != 0 || sourceOrigin.z != 0 || destinationOrigin.z != 0 || sourceSize.depth != 1) {
 		char why[160];
@@ -9517,6 +9960,25 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 	if (to == NULL) {
 		return;
 	}
+	if (hm_nocopy_sync_on()) {
+		if ([(ArcturusBuffer *)sourceBuffer hakiosIsNoCopy]) [(ArcturusBuffer *)sourceBuffer hakiosSyncNoCopyIn:"blitB2T"];
+		ArcturusBuffer *dpb = [(ArcturusTexture *)destinationTexture hakiosParentBuffer];
+		if (dpb != nil && [dpb hakiosIsNoCopy]) {
+			[_commandBuffer hakiosNoteNoCopyWriteBack:([(ArcturusTexture *)destinationTexture hakiosIsBufferCopy] ? destinationTexture : (id)dpb)];
+		}
+	}
+	if (hm_diag_icon_on() && hm_is_iconservices()) {
+		static int logged;
+		if (__sync_fetch_and_add(&logged, 1) < 48) {
+			ArcturusBuffer *dpb = [(ArcturusTexture *)destinationTexture hakiosParentBuffer];
+			hm_print("diag-bufview: blitB2T %lux%lu srcLen=%lu srcNoCopy=%d srcOff=%lu bpr=%lu -> dstFmt=%lu dstBuf=%d dstNoCopy=%d\n",
+				 (unsigned long)sourceSize.width, (unsigned long)sourceSize.height,
+				 (unsigned long)[sourceBuffer length], [(ArcturusBuffer *)sourceBuffer hakiosIsNoCopy] ? 1 : 0,
+				 (unsigned long)sourceOffset, (unsigned long)sourceBytesPerRow,
+				 (unsigned long)[destinationTexture pixelFormat], dpb != nil ? 1 : 0,
+				 (dpb != nil && [dpb hakiosIsNoCopy]) ? 1 : 0);
+		}
+	}
 	/* a layer of an array or cube, or planes of a 3D texture: the processor copies them out of the buffer's shared memory
 	 * when the copy is encoded, as for block formats below -- the 2D copy writes one 2D image, and Resident Evil 4 fills
 	 * its 64-layer and 3D tables so */
@@ -9634,6 +10096,29 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 	if (to == NULL) {
 		arcturus_engine_cb_refuse(cb, "a texture-to-buffer copy named a buffer that is not this device's");
 		return;
+	}
+	if (hm_nocopy_sync_on()) {
+		ArcturusBuffer *spb = [(ArcturusTexture *)sourceTexture hakiosParentBuffer];
+		if (spb != nil && [spb hakiosIsNoCopy]) {
+			if ([(ArcturusTexture *)sourceTexture hakiosIsBufferCopy]) {
+				[(ArcturusTexture *)sourceTexture hakiosSyncBufferCopyIn:"blitT2B"];
+			} else {
+				[spb hakiosSyncNoCopyIn:"blitT2B"];
+			}
+		}
+		if ([(ArcturusBuffer *)destinationBuffer hakiosIsNoCopy]) [_commandBuffer hakiosNoteNoCopyWriteBack:destinationBuffer];
+	}
+	if (hm_diag_icon_on() && hm_is_iconservices()) {
+		static int logged;
+		if (__sync_fetch_and_add(&logged, 1) < 48) {
+			ArcturusBuffer *spb = [(ArcturusTexture *)sourceTexture hakiosParentBuffer];
+			hm_print("diag-bufview: blitT2B %lux%lu srcFmt=%lu srcBuf=%d srcNoCopy=%d -> dstLen=%lu dstNoCopy=%d dstOff=%lu bpr=%lu\n",
+				 (unsigned long)sourceSize.width, (unsigned long)sourceSize.height,
+				 (unsigned long)[sourceTexture pixelFormat], spb != nil ? 1 : 0,
+				 (spb != nil && [spb hakiosIsNoCopy]) ? 1 : 0,
+				 (unsigned long)[destinationBuffer length], [(ArcturusBuffer *)destinationBuffer hakiosIsNoCopy] ? 1 : 0,
+				 (unsigned long)destinationOffset, (unsigned long)destinationBytesPerRow);
+		}
 	}
 	if (sourceSlice != 0 || sourceOrigin.z != 0 || sourceSize.depth != 1 || sourceSize.width == 0 || sourceSize.height == 0) {
 		char why[160];
@@ -9982,10 +10467,27 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 		return;
 	}
 	for (unsigned i = 0; i < _highest; i++) {
+		if (hm_nocopy_sync_on() && _buffers[i] != nil && [_buffers[i] hakiosIsNoCopy]) {
+			[_buffers[i] hakiosSyncNoCopyIn:"cs"];
+			[_commandBuffer hakiosNoteNoCopyWriteBack:_buffers[i]];
+		}
 		buffers[i] = _buffers[i] != nil ? [_buffers[i] hakiosBuffer] : NULL;
 		offsets[i] = _offsets[i];
 	}
 	for (unsigned i = 0; i < _highestTexture; i++) {
+		if (hm_nocopy_sync_on() && _textures[i] != nil) {
+			ArcturusBuffer *pb = [_textures[i] hakiosParentBuffer];
+			if (pb != nil && [pb hakiosIsNoCopy]) {
+				if ([_textures[i] hakiosIsBufferCopy]) {
+					[_textures[i] hakiosSyncBufferCopyIn:"csTex"];
+				} else {
+					[pb hakiosSyncNoCopyIn:"csTex"];
+				}
+				if (([_textures[i] usage] & MTLTextureUsageShaderWrite) != 0) {
+					[_commandBuffer hakiosNoteNoCopyWriteBack:([_textures[i] hakiosIsBufferCopy] ? (id)_textures[i] : (id)pb)];
+				}
+			}
+		}
 		textures[i] = _textures[i] != nil ? [_textures[i] hakiosTexture] : NULL;
 	}
 	for (unsigned i = 0; i < _highestSampler; i++) {
@@ -11618,6 +12120,10 @@ hm_check_nocopy_stage(const char *stage, ArcturusBuffer *const *objs, arcturus_e
 	for (unsigned i = 0; i < count; i++) {
 		ArcturusBuffer *obj = objs[i];
 		if (obj == nil || ptrs[i] == NULL || ![obj hakiosIsNoCopy]) continue;
+		if (syncOn) {
+			[obj hakiosSyncNoCopyIn:stage];
+			continue;
+		}
 		void *caller = [obj hakiosCallerBytes];
 		NSUInteger callerLen = [obj hakiosCallerLength];
 		if (caller == NULL || callerLen == 0 || callerLen > (16u << 20)) continue;
@@ -11632,9 +12138,23 @@ hm_check_nocopy_stage(const char *stage, ArcturusBuffer *const *objs, arcturus_e
 				hm_print("diag-nocopy: DRIFT stage=%s idx=%u len=%lu gpu=%s caller=%s\n",
 					 stage, i, (unsigned long)callerLen, ghex, chex);
 			}
-			if (syncOn) {
-				memcpy(gpu, caller, callerLen);
-			}
+		}
+	}
+}
+
+static void
+hm_check_nocopy_tex_stage(const char *stage, ArcturusTexture *const *objs, unsigned count, BOOL syncOn)
+{
+	if (!syncOn) return;
+	for (unsigned i = 0; i < count; i++) {
+		ArcturusTexture *tex = objs[i];
+		if (tex == nil) continue;
+		ArcturusBuffer *pb = [tex hakiosParentBuffer];
+		if (pb == nil || ![pb hakiosIsNoCopy]) continue;
+		if ([tex hakiosIsBufferCopy]) {
+			[tex hakiosSyncBufferCopyIn:stage];
+		} else {
+			[pb hakiosSyncNoCopyIn:stage];
 		}
 	}
 }
@@ -11649,6 +12169,8 @@ hm_diag_fa16(arcturus_engine_program *program, const char *progName,
 	static NSMutableSet *seenBuf5;
 	static NSMutableSet *seenUberg;
 	static unsigned fmt1Logged;
+	static unsigned t0R8Logged;
+	static unsigned t0F16Logged;
 
 	if (!hm_diag_icon_on() || !hm_is_iconservices() || progName == NULL || strstr(progName, "fa16dhipa4") == NULL) return;
 	pthread_mutex_lock(&lock);
@@ -11686,7 +12208,78 @@ hm_diag_fa16(arcturus_engine_program *program, const char *progName,
 		}
 	}
 	unsigned t0Fmt = 0;
-	if (fsTexCount > 0 && fsTex[0] != nil) t0Fmt = (unsigned)[fsTex[0] pixelFormat];
+	if (fsTexCount > 0 && fsTex[0] != nil) {
+		ArcturusTexture *t0 = fsTex[0];
+		t0Fmt = (unsigned)[t0 pixelFormat];
+		BOOL logR8 = (t0Fmt == MTLPixelFormatA8Unorm || t0Fmt == MTLPixelFormatR8Unorm) && t0R8Logged < 12;
+		BOOL logF16 = (t0Fmt == MTLPixelFormatRGBA16Float) && t0F16Logged < 8;
+		if (logR8 || logF16) {
+			arcturus_engine_texture *at = [t0 hakiosTexture];
+			unsigned origin = at != NULL ? arcturus_engine_texture_origin(at) : 99;
+			unsigned w = at != NULL ? arcturus_engine_texture_width(at) : 0;
+			unsigned h = at != NULL ? arcturus_engine_texture_height(at) : 0;
+			uint64_t bpr = at != NULL ? arcturus_engine_texture_bytes_per_row(at) : 0;
+			const uint8_t *base = at != NULL ? (const uint8_t *)arcturus_engine_texture_contents(at) : NULL;
+			ArcturusBuffer *pb = [t0 hakiosParentBuffer];
+			int hasBuf = pb != nil ? 1 : 0;
+			int noCopy = (pb != nil && [pb hakiosIsNoCopy]) ? 1 : 0;
+			if (logR8) {
+				t0R8Logged++;
+				if (origin == 3 || base == NULL || bpr < w || w == 0 || h == 0) {
+					hm_print("diag-t0pix: fmt=%u %ux%u origin=%u hasBuf=%d noCopy=%d (unreadable)\n",
+						 t0Fmt, w, h, origin, hasBuf, noCopy);
+				} else {
+					unsigned nz = 0, minv = 255, maxv = 0;
+					for (unsigned y = 0; y < h; y++) {
+						const uint8_t *row = base + (uint64_t)y * bpr;
+						for (unsigned x = 0; x < w; x++) {
+							unsigned v = row[x];
+							if (v) nz++;
+							if (v < minv) minv = v;
+							if (v > maxv) maxv = v;
+						}
+					}
+					unsigned x1 = 32 < w ? 32 : w - 1, y1 = 32 < h ? 32 : h - 1;
+					unsigned x2 = 64 < w ? 64 : w - 1, y2 = 64 < h ? 64 : h - 1;
+					hm_print("diag-t0pix: fmt=%u %ux%u origin=%u hasBuf=%d noCopy=%d nz=%u min=%u max=%u p0=%u p32=%u p64=%u\n",
+						 t0Fmt, w, h, origin, hasBuf, noCopy, nz, minv, maxv,
+						 base[0], base[(uint64_t)y1 * bpr + x1], base[(uint64_t)y2 * bpr + x2]);
+				}
+			} else if (logF16) {
+				t0F16Logged++;
+				if (origin == 3 || base == NULL || bpr < (uint64_t)w * 8 || w == 0 || h == 0) {
+					hm_print("diag-t0pix: fmt=%u %ux%u origin=%u hasBuf=%d noCopy=%d (unreadable)\n",
+						 t0Fmt, w, h, origin, hasBuf, noCopy);
+				} else {
+					unsigned nz = 0;
+					float maxRGB = 0.0f;
+					for (unsigned y = 0; y < h; y++) {
+						const uint16_t *row = (const uint16_t *)(base + (uint64_t)y * bpr);
+						for (unsigned x = 0; x < w; x++) {
+							float r = hm_f16_to_f32(row[x * 4 + 0]);
+							float g = hm_f16_to_f32(row[x * 4 + 1]);
+							float b = hm_f16_to_f32(row[x * 4 + 2]);
+							float a = hm_f16_to_f32(row[x * 4 + 3]);
+							if (r != 0.0f || g != 0.0f || b != 0.0f || a != 0.0f) nz++;
+							if (r > maxRGB) maxRGB = r;
+							if (g > maxRGB) maxRGB = g;
+							if (b > maxRGB) maxRGB = b;
+						}
+					}
+					unsigned x1 = 32 < w ? 32 : w - 1, y1 = 32 < h ? 32 : h - 1;
+					unsigned x2 = 64 < w ? 64 : w - 1, y2 = 64 < h ? 64 : h - 1;
+					const uint16_t *q0 = (const uint16_t *)base;
+					const uint16_t *q1 = (const uint16_t *)(base + (uint64_t)y1 * bpr) + x1 * 4;
+					const uint16_t *q2 = (const uint16_t *)(base + (uint64_t)y2 * bpr) + x2 * 4;
+					hm_print("diag-t0pix: fmt=%u %ux%u origin=%u hasBuf=%d noCopy=%d nz=%u maxRGB=%.2f p0=%.2f,%.2f,%.2f,%.2f p32=%.2f,%.2f,%.2f,%.2f p64=%.2f,%.2f,%.2f,%.2f\n",
+						 t0Fmt, w, h, origin, hasBuf, noCopy, nz, maxRGB,
+						 hm_f16_to_f32(q0[0]), hm_f16_to_f32(q0[1]), hm_f16_to_f32(q0[2]), hm_f16_to_f32(q0[3]),
+						 hm_f16_to_f32(q1[0]), hm_f16_to_f32(q1[1]), hm_f16_to_f32(q1[2]), hm_f16_to_f32(q1[3]),
+						 hm_f16_to_f32(q2[0]), hm_f16_to_f32(q2[1]), hm_f16_to_f32(q2[2]), hm_f16_to_f32(q2[3]));
+				}
+			}
+		}
+	}
 	if (fsCount > 6 && fsBufs[6] != NULL) {
 		const uint64_t total6 = arcturus_engine_buffer_length(fsBufs[6]);
 		const uint64_t off6 = fsOffs[6];
@@ -12106,6 +12699,8 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 		BOOL syncOn = hm_nocopy_sync_on();
 		hm_check_nocopy_stage("vs", _vsBuffers, _vsBufPtr, _vsHighest, syncOn);
 		hm_check_nocopy_stage("fs", _fsBuffers, _fsBufPtr, _fsHighest, syncOn);
+		hm_check_nocopy_tex_stage("drawVsTex", _vsTextures, _vsHighestTexture, syncOn);
+		hm_check_nocopy_tex_stage("drawFsTex", _fsTextures, _fsHighestTexture, syncOn);
 	}
 	hm_diag_fa16(program, arcturus_engine_program_name(program), _fsBufPtr, _fsOffsets, _fsHighest, _fsTextures, _fsHighestTexture);
 	hm_geom(arcturus_engine_program_name(program), _vsBufPtr, _vsOffsets, _vsHighest, (unsigned)count, (unsigned)instances, (unsigned)baseInstance, &_pass);

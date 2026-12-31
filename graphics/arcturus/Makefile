@@ -120,7 +120,8 @@ IOS_LIBS     += $(ARCTURUS_ENGINE_IOS_MESA_LIBS)
 # command buffers', the device's and the library reader's, and an edit of a pass's bookkeeping in command.hpp emptied
 # the window server's cache as a compiler change would: 361 stages compiled again on the next boot)
 IOS_CACHE_HEADERS := $(filter-out %/command.hpp %/gpu.hpp %/pm4.hpp %/fake_gpu.hpp %/metallib.hpp,$(wildcard include/arcturus-engine/*.hpp))
-IOS_CACHE_BUILD := $(shell (printf '%s\n' '$(ARCTURUS_CHIP)'; cat src/compiler.cpp $(IOS_CACHE_HEADERS) $(wildcard $(filter %.a,$(ARCTURUS_ENGINE_IOS_MESA_LIBS)))) 2>/dev/null \
+IOS_CACHE_MESA_SRCS := $(sort $(wildcard tools/mesa/air/*.[ch] tools/mesa/*.patch))
+IOS_CACHE_BUILD ?= $(shell (printf '%s\n' '$(ARCTURUS_CHIP)'; cat src/compiler.cpp $(IOS_CACHE_HEADERS) $(IOS_CACHE_MESA_SRCS)) 2>/dev/null \
 	| (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-24)
 ifneq ($(strip $(IOS_CACHE_BUILD)),)
 IOS_CXXFLAGS += -DARCTURUS_ENGINE_CACHE_BUILD='"$(IOS_CACHE_BUILD)"'

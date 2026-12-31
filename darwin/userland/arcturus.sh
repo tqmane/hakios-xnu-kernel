@@ -13,7 +13,10 @@ M=$IOS_REPO/graphics/arcturus
 export IOS_ARCH=arm64e
 mkdir -p "$OBJ"
 "$M/tools/mk-mesa.sh" > "$OBJ/mk-mesa.log" 2>&1 || { tail -20 "$OBJ/mk-mesa.log" >&2; exit 1; }
-make -s -C "$M" ios MESA=1 IOS_ARCH=$IOS_ARCH ARCTURUS_CHIP="${ARCTURUS_CHIP:-}" XNUDEPS="$XNUDEPS" -j"$(nproc)"
+CACHE_BUILD_ARG=
+if [ -n "${IOS_CACHE_BUILD:-}" ]; then CACHE_BUILD_ARG="IOS_CACHE_BUILD=$IOS_CACHE_BUILD"; fi
+# shellcheck disable=SC2086  # (CACHE_BUILD_ARG is empty or one make override)
+make -s -C "$M" ios MESA=1 IOS_ARCH=$IOS_ARCH ARCTURUS_CHIP="${ARCTURUS_CHIP:-}" $CACHE_BUILD_ARG XNUDEPS="$XNUDEPS" -j"$(nproc)"
 TMPMK=$(mktemp /tmp/arcturus-mesa-libs.XXXXXX.mk)
 trap 'rm -f "$TMPMK"' EXIT
 printf 'include tools/compiler.mk\nprint:\n\t@echo $(ARCTURUS_ENGINE_IOS_MESA_LIBS)\n' > "$TMPMK"

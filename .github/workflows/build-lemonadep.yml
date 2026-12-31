@@ -8,6 +8,11 @@ on:
         required: false
         type: boolean
         default: false
+      cache_build:
+        description: 'Optional IOS_CACHE_BUILD override to reuse an existing shader stage cache'
+        required: false
+        type: string
+        default: ''
   push:
     branches:
       - lemonadep
@@ -142,6 +147,7 @@ jobs:
         env:
           BUILD: 24B119
           ARCTURUS_CHIP: a660
+          IOS_CACHE_BUILD: ${{ github.event.inputs.cache_build }}
         run: |
           IOS_DIR="$(cd .. && pwd)/ios27"
           export IOS="$IOS_DIR" OBJ="$IOS_DIR/obj"
