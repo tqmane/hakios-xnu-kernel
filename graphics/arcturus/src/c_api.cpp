@@ -1586,7 +1586,17 @@ void arcturus_engine_program_diag(const arcturus_engine_program* p, char* out, s
         pos += size_t(w);
         first = false;
     }
-    if (pos + 1 < outSize) snprintf(out + pos, outSize - pos, "])");
+    if (pos + 1 < outSize) {
+        int w = snprintf(out + pos, outSize - pos, "])");
+        if (w > 0 && size_t(w) < outSize - pos) pos += size_t(w);
+        else pos = outSize - 1;
+    }
+    if (pos + 1 < outSize) {
+        snprintf(out + pos, outSize - pos, " dt=%u pvt=%u cl=%u reg=%u/%u bs=%u ep=%u",
+                 unsigned(fs.k.doubleThreadsize), unsigned(fs.k.pvtmemSize), unsigned(fs.k.constlen),
+                 unsigned(fs.k.maxReg), unsigned(fs.k.maxHalfReg), unsigned(fs.k.branchstackHw),
+                 unsigned(fs.k.earlyPreamble));
+    }
 }
 
 // STAGE 0 is the vertex stage, 1 the fragment stage; another number has no resources
