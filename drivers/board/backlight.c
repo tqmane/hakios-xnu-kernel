@@ -465,6 +465,8 @@ apply(uint32_t level)
 	switch (profile.backend) {
 	case BL_DCS: {
 		uint32_t raw = bl_level_to_raw(level, profile.raw_min, profile.raw_max);
+		static uint32_t dcs_logs;
+		uint32_t trace = 0;
 
 		if (raw == shown_raw) {
 			break;
@@ -473,6 +475,10 @@ apply(uint32_t level)
 			return false;
 		}
 		shown_raw = raw;
+		if (dcs_logs < 16 || (PE_parse_boot_argn("bl_trace", &trace, sizeof(trace)) && trace != 0)) {
+			dcs_logs++;
+			say("backlight: dcs: level %u -> raw %u (msb=%u)\n", level, raw, profile.little_endian ? 0u : 1u);
+		}
 		break;
 	}
 	case BL_SOFT: {

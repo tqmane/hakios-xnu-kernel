@@ -82,6 +82,34 @@ number_of(CFTypeRef value, double *out)
 	return false;
 }
 
+/* iOS 27 passes DisplayBrightness as a CFDictionaryRef instead of a bare CFNumber. */
+static bool
+brightness_of(CFTypeRef value, double *out)
+{
+	if (number_of(value, out)) {
+		return true;
+	}
+	if (value == NULL || CFGetTypeID(value) != CFDictionaryGetTypeID()) {
+		return false;
+	}
+	for (unsigned i = 0; i < 4; i++) {
+		CFStringRef k = CFSTR("Brightness");
+		CFTypeRef entry;
+
+		switch (i) {
+		case 1: k = CFSTR("brightness"); break;
+		case 2: k = CFSTR("CurrentBrightness"); break;
+		case 3: k = CFSTR("levelPercentage"); break;
+		default: break;
+		}
+		entry = CFDictionaryGetValue((CFDictionaryRef)value, k);
+		if (number_of(entry, out)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static bool
 key_is(CFTypeRef key, CFStringRef name)
 {
@@ -91,7 +119,7 @@ key_is(CFTypeRef key, CFStringRef name)
 static void
 trace_key(const char *what, int which, CFTypeRef key, CFTypeRef value)
 {
-	char k[96] = "?", line[256];
+	char k[96] = "?", line[320];
 	double number = 0;
 
 	if (!trace) {
@@ -102,23 +130,40 @@ trace_key(const char *what, int which, CFTypeRef key, CFTypeRef value)
 	}
 	if (number_of(value, &number)) {
 		snprintf(line, sizeof(line), "hakios-brightness: %s: %s %s %s = %g\n", process, class_names[which], what, k, number);
+	} else if (value != NULL) {
+#ifndef BRIGHTNESS_SLIDER_TEST
+		CFStringRef desc = CFCopyDescription(value);
+		char d[181] = "(no desc)";
+
+		if (desc != NULL) {
+			CFStringGetCString(desc, d, sizeof(d), kCFStringEncodingUTF8);
+			CFRelease(desc);
+			for (char *p = d; *p != '\0'; p++) {
+				if (*p == '\n' || *p == '\r' || *p == '\t') {
+					*p = ' ';
+				}
+			}
+		}
+		snprintf(line, sizeof(line), "hakios-brightness: %s: %s %s %s = %s\n", process, class_names[which], what, k, d);
+#else
+		snprintf(line, sizeof(line), "hakios-brightness: %s: %s %s %s (not a number)\n", process, class_names[which], what, k);
+#endif
 	} else {
-		snprintf(line, sizeof(line), "hakios-brightness: %s: %s %s %s%s\n", process, class_names[which], what, k,
-		    value != NULL ? " (not a number)" : "");
+		snprintf(line, sizeof(line), "hakios-brightness: %s: %s %s %s\n", process, class_names[which], what, k);
 	}
 	say(line);
 }
 
 /* What the kernel is told, for a property of ours (any other is not looked at). */
 static void
-to_kernel(CFTypeRef key, CFTypeRef value)
+to_kernel(int which, CFTypeRef key, CFTypeRef value)
 {
 	double number;
 
-	if (!number_of(value, &number)) {
-		return;
-	}
 	if (key_is(key, CFSTR("DisplayBrightness"))) {
+		if (!brightness_of(value, &number)) {
+			return;
+		}
 		/*
 		 * (kept to 0..1 as a double, before it is made an integer: one out of an int's range does not convert,
 		 * and a NaN, which no comparison keeps out, became level 0 -- a dark panel -- on this processor)
@@ -129,8 +174,25 @@ to_kernel(CFTypeRef key, CFTypeRef value)
 		number = number < 0.0 ? 0.0 : number > 1.0 ? 1.0 : number;
 		write_value("hw.backlight.level", (int)(number * 1000.0 + 0.5));
 	} else if (key_is(key, CFSTR("DisplayBrightnessAuto"))) {
+		/* Ignore backboardd's own BrightnessSystem startup default forcing auto-brightness on. */
+		if (which != CLIENT || !number_of(value, &number)) {
+			return;
+		}
 		write_value("hw.backlight.auto", number != 0.0);
 	}
+}
+
+static bool
+read_brightness_level(float *level_out)
+{
+	int value, automatic = 0;
+
+	if (!read_value(read_value("hw.backlight.auto", &automatic) && automatic ? "hw.backlight.shown" : "hw.backlight.level",
+	    &value)) {
+		return false;
+	}
+	*level_out = (float)value / 1000.0f;
+	return true;
 }
 
 /* The kernel's answer for one of ours, retained (a copy); NULL for any other key. */
@@ -140,14 +202,11 @@ from_kernel(CFTypeRef key)
 	int value;
 
 	if (key_is(key, CFSTR("DisplayBrightness"))) {
-		int automatic = 0;
 		float level;
 
-		if (!read_value(read_value("hw.backlight.auto", &automatic) && automatic ? "hw.backlight.shown" : "hw.backlight.level",
-		    &value)) {
+		if (!read_brightness_level(&level)) {
 			return NULL;
 		}
-		level = (float)value / 1000.0f;
 		return CFNumberCreate(kCFAllocatorDefault, kCFNumberFloatType, &level);
 	}
 	if (key_is(key, CFSTR("DisplayBrightnessAuto"))) {
@@ -163,23 +222,60 @@ static signed char
 set_property(int which, id self, SEL selector, id value, id key)
 {
 	trace_key("set", which, (CFTypeRef)key, (CFTypeRef)value);
-	to_kernel((CFTypeRef)key, (CFTypeRef)value);
+	to_kernel(which, (CFTypeRef)key, (CFTypeRef)value);
 	return original_set[which](self, selector, value, key);
 }
 
 static id
 copy_property(int which, id self, SEL selector, id key)
 {
-	CFTypeRef ours = from_kernel((CFTypeRef)key);
-	id theirs;
+	if (key_is((CFTypeRef)key, CFSTR("DisplayBrightness"))) {
+		float level;
 
-	if (ours != NULL) {
-		trace_key("copy (ours)", which, (CFTypeRef)key, ours);
-		return (id)ours;
+		if (read_brightness_level(&level)) {
+			id theirs = original_copy[which](self, selector, key);
+			CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloatType, &level);
+
+			if (theirs != NULL && num != NULL && CFGetTypeID((CFTypeRef)theirs) == CFDictionaryGetTypeID()) {
+				CFMutableDictionaryRef dict = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0,
+				    (CFDictionaryRef)theirs);
+
+				if (dict != NULL) {
+					CFDictionarySetValue(dict, CFSTR("Brightness"), num);
+					if (CFDictionaryGetValue((CFDictionaryRef)theirs, CFSTR("CurrentBrightness")) != NULL) {
+						CFDictionarySetValue(dict, CFSTR("CurrentBrightness"), num);
+					}
+					if (CFDictionaryGetValue((CFDictionaryRef)theirs, CFSTR("levelPercentage")) != NULL) {
+						CFDictionarySetValue(dict, CFSTR("levelPercentage"), num);
+					}
+					CFRelease(num);
+					CFRelease((CFTypeRef)theirs);
+					trace_key("copy (ours-dict)", which, (CFTypeRef)key, dict);
+					return (id)dict;
+				}
+			}
+			if (theirs != NULL) {
+				CFRelease((CFTypeRef)theirs);
+			}
+			if (num != NULL) {
+				trace_key("copy (ours)", which, (CFTypeRef)key, num);
+				return (id)num;
+			}
+			return NULL;
+		}
 	}
-	theirs = original_copy[which](self, selector, key);
-	trace_key("copy", which, (CFTypeRef)key, (CFTypeRef)theirs);
-	return theirs;
+	{
+		CFTypeRef ours = from_kernel((CFTypeRef)key);
+		id theirs;
+
+		if (ours != NULL) {
+			trace_key("copy (ours)", which, (CFTypeRef)key, ours);
+			return (id)ours;
+		}
+		theirs = original_copy[which](self, selector, key);
+		trace_key("copy", which, (CFTypeRef)key, (CFTypeRef)theirs);
+		return theirs;
+	}
 }
 
 static signed char client_set(id s, SEL c, id v, id k) { return set_property(CLIENT, s, c, v, k); }

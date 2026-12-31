@@ -10,6 +10,7 @@
  *   brightness_slider_test SCENARIO      one scenario a process
  */
 #define _GNU_SOURCE
+#define BRIGHTNESS_SLIDER_TEST 1
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -39,29 +40,40 @@ typedef uint32_t CFStringEncoding;
 typedef const void *CFTypeRef, *CFAllocatorRef;
 typedef enum { kCFNumberFloatType = 5, kCFNumberDoubleType = 6 } CFNumberType;
 
-enum { TYPE_BOOLEAN = 1, TYPE_NUMBER, TYPE_STRING };
+enum { TYPE_BOOLEAN = 1, TYPE_NUMBER, TYPE_STRING, TYPE_DICTIONARY };
+struct test_dict_entry {
+	const char *key;
+	const void *val;
+};
 struct test_cf {
 	CFTypeID type;
 	double number;                  /* a boolean's value, a number's */
 	const char *string;
+	struct test_dict_entry entries[8];
+	unsigned count;
+	bool owned_values;
 };
-typedef const struct test_cf *CFStringRef, *CFBooleanRef, *CFNumberRef;
+typedef const struct test_cf *CFStringRef, *CFBooleanRef, *CFNumberRef, *CFDictionaryRef;
+typedef struct test_cf *CFMutableDictionaryRef;
 
 #define kCFAllocatorDefault     NULL
 #define kCFStringEncodingUTF8   0x08000100
-#define CFSTR(s)                ((CFStringRef)&(const struct test_cf){ TYPE_STRING, 0, (s) })
-static const struct test_cf true_object = { TYPE_BOOLEAN, 1, NULL }, false_object = { TYPE_BOOLEAN, 0, NULL };
+#define CFSTR(s)                ((CFStringRef)&(const struct test_cf){ TYPE_STRING, 0, (s), { { 0 } }, 0, false })
+static const struct test_cf true_object = { TYPE_BOOLEAN, 1, NULL, { { 0 } }, 0, false };
+static const struct test_cf false_object = { TYPE_BOOLEAN, 0, NULL, { { 0 } }, 0, false };
 #define kCFBooleanTrue          (&true_object)
 #define kCFBooleanFalse         (&false_object)
 
 static CFTypeID CFBooleanGetTypeID(void) { return TYPE_BOOLEAN; }
 static CFTypeID CFNumberGetTypeID(void) { return TYPE_NUMBER; }
 static CFTypeID CFStringGetTypeID(void) { return TYPE_STRING; }
+static CFTypeID CFDictionaryGetTypeID(void) { return TYPE_DICTIONARY; }
 static CFTypeID CFGetTypeID(CFTypeRef object) { return ((const struct test_cf *)object)->type; }
 static Boolean CFBooleanGetValue(CFBooleanRef b) { return b->number != 0; }
 static CFTypeRef CFRetain(CFTypeRef object) { return object; }
 
 static int numbers_made;                /* CFNumberCreate()s less CFRelease()s of them */
+static int dicts_made;
 
 static Boolean
 CFNumberGetValue(CFNumberRef number, CFNumberType type, void *out)
@@ -89,9 +101,84 @@ CFNumberCreate(CFAllocatorRef allocator, CFNumberType type, const void *value)
 static void
 CFRelease(CFTypeRef object)
 {
-	if (object != kCFBooleanTrue && object != kCFBooleanFalse && CFGetTypeID(object) == TYPE_NUMBER) {
+	if (object == NULL || object == kCFBooleanTrue || object == kCFBooleanFalse) {
+		return;
+	}
+	if (CFGetTypeID(object) == TYPE_NUMBER) {
 		numbers_made--;
 		free((void *)object);
+	} else if (CFGetTypeID(object) == TYPE_DICTIONARY) {
+		const struct test_cf *d = object;
+
+		if (d->owned_values) {
+			for (unsigned i = 0; i < d->count; i++) {
+				CFRelease(d->entries[i].val);
+			}
+		}
+		dicts_made--;
+		free((void *)object);
+	}
+}
+
+static const void *
+CFDictionaryGetValue(CFDictionaryRef dict, const void *key)
+{
+	const struct test_cf *k = key;
+
+	for (unsigned i = 0; i < dict->count; i++) {
+		if (strcmp(dict->entries[i].key, k->string) == 0) {
+			return dict->entries[i].val;
+		}
+	}
+	return NULL;
+}
+
+static CFMutableDictionaryRef
+CFDictionaryCreateMutableCopy(CFAllocatorRef allocator, CFIndex capacity, CFDictionaryRef dict)
+{
+	struct test_cf *copy = calloc(1, sizeof(*copy));
+
+	(void)allocator;
+	(void)capacity;
+	copy->type = TYPE_DICTIONARY;
+	copy->count = dict->count;
+	copy->owned_values = true;
+	for (unsigned i = 0; i < dict->count; i++) {
+		copy->entries[i].key = dict->entries[i].key;
+		if (dict->entries[i].val != NULL && CFGetTypeID(dict->entries[i].val) == TYPE_NUMBER) {
+			const struct test_cf *n = dict->entries[i].val;
+			copy->entries[i].val = CFNumberCreate(NULL, kCFNumberDoubleType, &n->number);
+		} else {
+			copy->entries[i].val = dict->entries[i].val;
+		}
+	}
+	dicts_made++;
+	return copy;
+}
+
+static void
+CFDictionarySetValue(CFMutableDictionaryRef dict, const void *key, const void *value)
+{
+	const struct test_cf *k = key;
+	const void *stored = value;
+
+	if (dict->owned_values && value != NULL && CFGetTypeID(value) == TYPE_NUMBER) {
+		const struct test_cf *n = value;
+		stored = CFNumberCreate(NULL, kCFNumberDoubleType, &n->number);
+	}
+	for (unsigned i = 0; i < dict->count; i++) {
+		if (strcmp(dict->entries[i].key, k->string) == 0) {
+			if (dict->owned_values) {
+				CFRelease(dict->entries[i].val);
+			}
+			dict->entries[i].val = stored;
+			return;
+		}
+	}
+	if (dict->count < 8) {
+		dict->entries[dict->count].key = k->string;
+		dict->entries[dict->count].val = stored;
+		dict->count++;
 	}
 }
 
@@ -159,11 +246,27 @@ their_set_property(id self, SEL selector, id value, id key)
 	return 1;
 }
 
+static bool return_dict_on_copy;
+static double dict_copy_brightness = 0.0;
+
 static id
 their_copy_property(id self, SEL selector, id key)
 {
-	(void)self, (void)selector, (void)key;
+	(void)self, (void)selector;
 	their_copies++;
+	if (return_dict_on_copy && key_is((CFTypeRef)key, CFSTR("DisplayBrightness"))) {
+		struct test_cf *d = calloc(1, sizeof(*d));
+
+		d->type = TYPE_DICTIONARY;
+		d->owned_values = true;
+		d->entries[0].key = "Brightness";
+		d->entries[0].val = number(dict_copy_brightness);
+		d->entries[1].key = "CurrentBrightness";
+		d->entries[1].val = number(0.0);
+		d->count = 2;
+		dicts_made++;
+		return (id)(void *)d;
+	}
 	return (id)(void *)number(0.25);
 }
 
@@ -464,6 +567,55 @@ scenario_copy(void)
 	CHECK(numbers_made == 0, "%d numbers made and not released", numbers_made);
 }
 
+/* iOS 27 CFDictionary DisplayBrightness and ignoring SERVER DisplayBrightnessAuto */
+static void
+scenario_dict(void)
+{
+	copy_fn copy_method = (copy_fn)classes[CLIENT].methods[1].imp;
+	SEL copy_sel = sel_registerName("copyPropertyForKey:");
+	struct test_cf *d = calloc(1, sizeof(*d));
+	struct test_cf *b = number(0.73);
+	const struct test_cf *answer;
+	const struct test_cf *val;
+
+	d->type = TYPE_DICTIONARY;
+	d->owned_values = false;
+	d->entries[0].key = "Brightness";
+	d->entries[0].val = b;
+	d->count = 1;
+	dicts_made++;
+	*sysctl_value("hw.backlight.level") = 123;
+	set("DisplayBrightness", d);
+	CHECK(*sysctl_value("hw.backlight.level") == 730, "dict Brightness 0.73: level %d, not 730",
+	    *sysctl_value("hw.backlight.level"));
+	CFRelease(b);
+	CFRelease(d);
+
+	/* SERVER-side DisplayBrightnessAuto must be ignored */
+	*sysctl_value("hw.backlight.auto") = 0;
+	to_kernel(SERVER, CFSTR("DisplayBrightnessAuto"), (CFTypeRef)kCFBooleanTrue);
+	CHECK(*sysctl_value("hw.backlight.auto") == 0, "SERVER DisplayBrightnessAuto changed kernel auto to %d",
+	    *sysctl_value("hw.backlight.auto"));
+
+	/* copy returns updated dictionary when original returns dictionary */
+	return_dict_on_copy = true;
+	dict_copy_brightness = 0.0;
+	*sysctl_value("hw.backlight.auto") = 0;
+	*sysctl_value("hw.backlight.level") = 550;
+	answer = (const struct test_cf *)copy_method(the_client, copy_sel, (id)(void *)CFSTR("DisplayBrightness"));
+	CHECK(answer != NULL && answer->type == TYPE_DICTIONARY, "expected dictionary from copy");
+	val = answer != NULL ? (const struct test_cf *)CFDictionaryGetValue(answer, CFSTR("Brightness")) : NULL;
+	CHECK(val != NULL && val->type == TYPE_NUMBER && fabs(val->number - 0.55) < 1e-5,
+	    "dict copy Brightness %g, not 0.55", val ? val->number : -1);
+	val = answer != NULL ? (const struct test_cf *)CFDictionaryGetValue(answer, CFSTR("CurrentBrightness")) : NULL;
+	CHECK(val != NULL && val->type == TYPE_NUMBER && fabs(val->number - 0.55) < 1e-5,
+	    "dict copy CurrentBrightness %g, not 0.55", val ? val->number : -1);
+	CFRelease(answer);
+	return_dict_on_copy = false;
+	CHECK(numbers_made == 0, "%d numbers made and not released", numbers_made);
+	CHECK(dicts_made == 0, "%d dicts made and not released", dicts_made);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -473,6 +625,7 @@ main(int argc, char **argv)
 		{ "not_a_number", scenario_not_a_number },
 		{ "auto", scenario_auto },
 		{ "copy", scenario_copy },
+		{ "dict", scenario_dict },
 	};
 
 	if (argc < 2) {

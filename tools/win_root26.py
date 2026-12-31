@@ -33,7 +33,7 @@ DEFAULT_JOBS = [
 
 STATIC_BINS = ['child', 'var_store', 'to_bench']
 DYN_BINS = ['net_test', 'devname_test', 'oslog', 'blue_test', 'rwtouch', 'cpu_test',
-            'apfsrw_test', 'torch_test', 'xtra_fetch', 'pm_test', 'record_test']
+            'apfsrw_test', 'torch_test', 'xtra_fetch', 'pm_test', 'record_test', 'camera_test']
 
 
 def write_hosts(path: pathlib.Path) -> None:
@@ -195,6 +195,7 @@ def main() -> int:
     ap.add_argument('--setup', action='store_true', help='keep SetupAssistant unconfigured')
     ap.add_argument('--timezone', default='UTC')
     ap.add_argument('--firmware-dir', type=pathlib.Path, default=None, help='optional local firmware/BOARD/fw directory')
+    ap.add_argument('--shader-cache', type=pathlib.Path, default=None, help='optional ArcturusEngine shader cache seed directory')
     ap.add_argument('--jobs', nargs='*', default=None)
     ap.add_argument('--allow', nargs='*', default=[])
     ap.add_argument('--rc-jobs', type=pathlib.Path, default=None)
@@ -251,6 +252,18 @@ def main() -> int:
         newline='\n',
     )
     (tree / 'share' / 'pattern.bin').write_bytes(bytes((i * 31 + (i >> 8)) & 0xff for i in range(300000)))
+
+    if args.shader_cache and args.shader_cache.is_dir():
+        cached = sorted(p for p in args.shader_cache.iterdir()
+                        if p.is_file() and p.suffix in ('.stage', '.kernel'))
+        if cached:
+            cdst = tree / 'share' / 'arcturus-engine-cache'
+            cdst.mkdir(parents=True, exist_ok=True)
+            total_bytes = 0
+            for p in cached:
+                shutil.copy2(p, cdst / p.name)
+                total_bytes += p.stat().st_size
+            print(f'win_root26: seeded {len(cached)} shader cache entries ({total_bytes} bytes)')
 
     # var.skel normalization (UTC timezone default on Windows)
     skel_lines = []
@@ -332,6 +345,16 @@ def main() -> int:
         '/hakios/lib/libhakios-backlight.dylib SpringBoard',
         '/hakios/lib/libhakios-brightness.dylib SpringBoard backboardd Preferences',
     ]
+    for dylib, line in [
+        ('libhakios-island.dylib', '/hakios/lib/libhakios-island.dylib SpringBoard'),
+        ('libhakios-capture.dylib', '/hakios/lib/libhakios-capture.dylib cameracaptured'),
+        ('libhakios-camapp.dylib', '/hakios/lib/libhakios-camapp.dylib Camera'),
+        ('libhakios-weather.dylib',
+         '/hakios/lib/libhakios-weather.dylib Weather WeatherWidget WeatherIntents WeatherAppIntents '
+         'WeatherDiagnosticExtension WeatherPoster Fitness'),
+    ]:
+        if (tree / 'lib' / dylib).is_file():
+            inject_lines.append(line)
     conf = tree / 'etc' / 'inject.conf'
     conf.write_text('\n'.join(inject_lines) + '\n', encoding='utf-8', newline='\n')
     expand_inject_conf(conf, ios / 'rootfs')

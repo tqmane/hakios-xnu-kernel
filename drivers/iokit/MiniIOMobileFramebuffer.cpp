@@ -599,6 +599,7 @@ public:
 	IOMemoryDescriptor * fFlipMemory[FLIP_BUFFERS];
 	IOMemoryMap *        fFlipMap[FLIP_BUFFERS];
 	uint32_t        fFlipBit, fFlipBit2;
+	uint32_t        fFlipFrame, fFlipTraceCount;
 	uint32_t        fStatFlips, fStatFlipsOver, fStatUnderruns, fFlipChecks, fStatFlushPending;
 	/* scanout (gScanout): the window server's surface on the panel, or flushed and not yet taken (each held, and its
 	 * shownReading up, so that no GPU work draws into it while the controller may fetch it); the pipe as the firmware left it,
@@ -1172,6 +1173,8 @@ IOMobileFramebuffer::flipStart(void)
 	fFlipBytes = frame;
 	fFlipBit = board->display.scanout_flush_bit;
 	fFlipBit2 = 0;
+	fFlipFrame = 0;
+	fFlipTraceCount = 0;
 	fPipe2Regs = NULL;
 	fPipe2Phys = 0;
 	fPipe2AddrDelta = 0;
@@ -1476,8 +1479,14 @@ IOMobileFramebuffer::pollFlipSettle(void)
 	IOLockLock(fFlipLock);
 	if (fPending != FLIP_NONE || fPendingSurface != NULL) {
 		hakios_mmio_watch("ctl0 CTL_FLUSH (pollFlipSettle)", fCtlPhys + CTL_FLUSH);
-		const bool taken = (fCtlRegs[CTL_FLUSH / 4] & flushMask) == 0;
+		bool taken = (fCtlRegs[CTL_FLUSH / 4] & flushMask) == 0;
 		hakios_mmio_watch(NULL, 0);
+		if (taken && gPanel.ok && !hakios_display_scan_video()) {
+			uint32_t curFrame = 0, curLine = 0;
+			if (hakios_display_scan(&curFrame, &curLine) && (int32_t)(curFrame - fFlipFrame) < 1) {
+				taken = false;
+			}
+		}
 		if (taken) {
 			if (fFrontSurface != NULL) {
 				OSDecrementAtomic((volatile SInt32 *) &fFrontSurface->shownReading);
@@ -1517,6 +1526,12 @@ IOMobileFramebuffer::flipSettle(void)
 			hakios_mmio_watch("ctl0 CTL_FLUSH (flipSettle)", fCtlPhys + CTL_FLUSH);
 			taken = (fCtlRegs[CTL_FLUSH / 4] & flushMask) == 0;
 			hakios_mmio_watch(NULL, 0);
+			if (taken && gPanel.ok && !hakios_display_scan_video()) {
+				uint32_t curFrame = 0, curLine = 0;
+				if (hakios_display_scan(&curFrame, &curLine) && (int32_t)(curFrame - fFlipFrame) < 1) {
+					taken = false;
+				}
+			}
 			if (!taken) {
 				delay_for_interval(100, NSEC_PER_USEC);
 			}
@@ -1613,6 +1628,19 @@ IOMobileFramebuffer::flipShow(unsigned buffer)
 	pipeUnscaled();
 	flushAddress(fPipeRegs, fPipe2Regs, fCtlRegs, fPipePhys, fPipe2Phys, fCtlPhys, fFlipPhys[buffer],
 	    fFlipPhys[buffer] + fPipe2AddrDelta, flushMask, fIntfIndex);
+	if (gPanel.ok && !hakios_display_scan_video()) {
+		uint32_t f = 0, l = 0;
+		if (hakios_display_scan(&f, &l)) {
+			fFlipFrame = f;
+		}
+		if (fFlipTraceCount < 8) {
+			hakios_mmio_watch("ctl0 CTL_FLUSH (trace)", fCtlPhys + CTL_FLUSH);
+			uint32_t ctlAfter = fCtlRegs[CTL_FLUSH / 4];
+			hakios_mmio_watch(NULL, 0);
+			IOLog("MiniIOMobileFramebuffer: flip #%u: ctl_flush_after=%#x frame=%u line=%u\n",
+			    fFlipTraceCount++, ctlAfter, f, l);
+		}
+	}
 	if (!fFlipQuiescing && fFlipLock != NULL) {
 		IOLockLock(fFlipLock);
 	}
@@ -1639,6 +1667,19 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address)
 	OSIncrementAtomic((volatile SInt32 *) &held->shownReading);
 	pipeScaled(held);
 	flushAddress(fPipeRegs, fPipe2Regs, fCtlRegs, fPipePhys, fPipe2Phys, fCtlPhys, address, address, flushMask, fIntfIndex);
+	if (gPanel.ok && !hakios_display_scan_video()) {
+		uint32_t f = 0, l = 0;
+		if (hakios_display_scan(&f, &l)) {
+			fFlipFrame = f;
+		}
+		if (fFlipTraceCount < 8) {
+			hakios_mmio_watch("ctl0 CTL_FLUSH (trace)", fCtlPhys + CTL_FLUSH);
+			uint32_t ctlAfter = fCtlRegs[CTL_FLUSH / 4];
+			hakios_mmio_watch(NULL, 0);
+			IOLog("MiniIOMobileFramebuffer: flip #%u: ctl_flush_after=%#x frame=%u line=%u\n",
+			    fFlipTraceCount++, ctlAfter, f, l);
+		}
+	}
 	if (!fFlipQuiescing && fFlipLock != NULL) {
 		IOLockLock(fFlipLock);
 	}
@@ -3220,7 +3261,13 @@ IOMobileFramebufferUserClient::armVSync(void)
 		 * the one told last (none twice, and none left out for a timer that ran late)
 		 */
 		scanObserve();
-		period = gPanel.period;
+		uint64_t panelNs = 0, wantNs = NSEC_PER_SEC / refreshHz();
+		absolutetime_to_nanoseconds(gPanel.period, &panelNs);
+		uint64_t div = (panelNs > 0 && wantNs > panelNs) ? (wantNs + panelNs / 2) / panelNs : 1;
+		if (div < 1) {
+			div = 1;
+		}
+		period = gPanel.period * div;
 		if (gPanel.ok) {
 			uint64_t next = scanNextStart(now + usToAbs(500));
 

@@ -941,45 +941,52 @@ poll_once(unsigned tick)
 	if (!pending && !down && tick % IDLE_LOOKS != 0) {
 		return true;
 	}
-	seen.looks++;
-	bool got = tcm_read_message(&code, payload, sizeof(payload), &len);
-	now = now_us();
-	if (!got) {
-		seen.bad++;
-		seen.reads_failed++;
-		trouble.last_failure_us = now;
-		if (seen.bad <= 4) {
-			say("synaptics_tcm: read failed: %s\n", failed);
-		}
-		if (down && now - trouble.last_good_us >= LIFT_US) {
-			release();
-		}
-		if (++trouble.failures >= TROUBLE_LOOKS) {
-			release();
-			say("synaptics_tcm: %u failed looks in a row; resets %u/%u\n",
-			    trouble.failures, trouble.resets, TROUBLE_RESETS);
-			if (trouble.resets++ >= TROUBLE_RESETS) {
-				return false;
-			}
-			reset_pulse();
-			if (!identify_and_configure(true)) {
-				return false;
-			}
-			trouble.failures = 0;
-		}
-		return true;
-	}
-	heard(now);
-	if (code == TCM_REPORT_TOUCH && len > 0) {
-		struct tcm_frame frame;
-		if (tcm_parse_touch_report(payload, len, &frame)) {
-			seen.reports++;
-			report(&frame);
-		} else {
+	for (unsigned drained = 0; drained < 4; drained++) {
+		seen.looks++;
+		bool got = tcm_read_message(&code, payload, sizeof(payload), &len);
+		now = now_us();
+		if (!got) {
 			seen.bad++;
+			seen.reads_failed++;
+			trouble.last_failure_us = now;
 			if (seen.bad <= 4) {
-				say("synaptics_tcm: unparsed touch report len=%u\n", len);
+				say("synaptics_tcm: read failed: %s\n", failed);
 			}
+			if (down && now - trouble.last_good_us >= LIFT_US) {
+				release();
+			}
+			if (++trouble.failures >= TROUBLE_LOOKS) {
+				release();
+				say("synaptics_tcm: %u failed looks in a row; resets %u/%u\n",
+				    trouble.failures, trouble.resets, TROUBLE_RESETS);
+				if (trouble.resets++ >= TROUBLE_RESETS) {
+					return false;
+				}
+				reset_pulse();
+				if (!identify_and_configure(true)) {
+					return false;
+				}
+				trouble.failures = 0;
+			}
+			return true;
+		}
+		heard(now);
+		if (code == TCM_REPORT_TOUCH && len > 0) {
+			struct tcm_frame frame;
+			if (tcm_parse_touch_report(payload, len, &frame)) {
+				seen.reports++;
+				report(&frame);
+			} else {
+				seen.bad++;
+				if (seen.bad <= 4) {
+					say("synaptics_tcm: unparsed touch report len=%u\n", len);
+				}
+			}
+		} else {
+			break;
+		}
+		if (gpio_get(PIN_INT)) {
+			break;
 		}
 	}
 	if (tick % (60 * 1000 / POLL_MS) == 0) {
@@ -1048,7 +1055,7 @@ synaptics_tcm_thread(__unused void *parameter, __unused wait_result_t result)
 			break;
 		}
 		done();
-		wait_ms(POLL_MS);
+		wait_ms(fingers_down() ? 4 : POLL_MS);
 	}
 	thread_terminate(current_thread());
 }
