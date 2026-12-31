@@ -594,10 +594,15 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	void (^_deallocator)(void *, NSUInteger);
 	void *_callerBytes;
 	NSUInteger _callerLength;
+	BOOL _isNoCopy;
 }
 - (instancetype)initWithHakiosDevice:(ArcturusDevice *)device length:(NSUInteger)length;
 - (instancetype)initWithHakiosDevice:(ArcturusDevice *)device length:(NSUInteger)length zero:(BOOL)zero;
 - (void)hakiosSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length;
+- (void)hakiosMarkNoCopyBytes:(void *)bytes length:(NSUInteger)length;
+- (BOOL)hakiosIsNoCopy;
+- (void *)hakiosCallerBytes;
+- (NSUInteger)hakiosCallerLength;
 - (arcturus_engine_buffer *)hakiosBuffer;
 - (void *)contents;
 @end
@@ -3805,6 +3810,51 @@ hm_print_callers(const char *what)
 	return buffer;
 }
 
+static void
+hm_hex_preview(char *out, size_t outCap, const uint8_t *bytes, uint64_t len, uint64_t off, uint64_t maxBytes)
+{
+	if (outCap == 0) return;
+	if (bytes == NULL || off >= len) {
+		snprintf(out, outCap, "-");
+		return;
+	}
+	uint64_t n = len - off;
+	if (n > maxBytes) n = maxBytes;
+	if (2 * n + 1 > outCap) n = (outCap - 1) / 2;
+	for (uint64_t k = 0; k < n; k++) snprintf(out + 2 * k, 3, "%02x", bytes[off + k]);
+	out[2 * n] = '\0';
+}
+
+static BOOL
+hm_diag_icon_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) on = hm_boot_arg_set("metal_diag_icon=1");
+	return on != 0;
+}
+
+static BOOL
+hm_nocopy_sync_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) on = hm_boot_arg_set("metal_nocopy_sync=1");
+	return on != 0;
+}
+
+static BOOL
+hm_is_iconservices(void)
+{
+	static int is = -1;
+
+	if (is < 0) {
+		const char *name = getprogname();
+		is = name != NULL && strcmp(name, "iconservicesagent") == 0;
+	}
+	return is != 0;
+}
+
 /* The GPU's memory is the kernel's allocation and nothing else: an application's own pages cannot be handed to it as
  * they are. So the bytes are copied into GPU memory as the buffer is made, and the deallocator is kept and called when
  * the buffer goes, as Metal promises. What the copy loses is the sharing: a write by the GPU is not seen in the caller's
@@ -3818,8 +3868,20 @@ hm_print_callers(const char *what)
 
 	HM_ONCE("a no-copy buffer was asked for; its bytes are copied into GPU memory, so neither side sees the other's later "
 		"writes\n");
-	if (buffer != nil && deallocator != nil) {
-		[buffer hakiosSetDeallocator:deallocator bytes:bytes length:length];
+	if (buffer != nil) {
+		[buffer hakiosMarkNoCopyBytes:bytes length:length];
+		if (deallocator != nil) {
+			[buffer hakiosSetDeallocator:deallocator bytes:bytes length:length];
+		}
+		if (hm_diag_icon_on() && hm_is_iconservices()) {
+			static int logged;
+			if (__sync_fetch_and_add(&logged, 1) < 32) {
+				char head[65];
+				hm_hex_preview(head, sizeof(head), (const uint8_t *)bytes, length, 0, 32);
+				hm_print("diag-nocopy: new len=%lu ptr=%p dealloc=%d head=%s\n",
+					 (unsigned long)length, bytes, deallocator != nil ? 1 : 0, head);
+			}
+		}
 	}
 	return buffer;
 }
@@ -5777,6 +5839,17 @@ HM_REFUSES_OUT_LOUD
 	_callerBytes = bytes;
 	_callerLength = length;
 }
+
+- (void)hakiosMarkNoCopyBytes:(void *)bytes length:(NSUInteger)length
+{
+	_isNoCopy = YES;
+	_callerBytes = bytes;
+	_callerLength = length;
+}
+
+- (BOOL)hakiosIsNoCopy { return _isNoCopy; }
+- (void *)hakiosCallerBytes { return _callerBytes; }
+- (NSUInteger)hakiosCallerLength { return _callerLength; }
 
 - (arcturus_engine_buffer *)hakiosBuffer { return _buffer; }
 
@@ -11537,6 +11610,121 @@ hm_skip_word(void)
 	return word[0] != '\0' ? word : NULL;
 }
 
+static void
+hm_check_nocopy_stage(const char *stage, ArcturusBuffer *const *objs, arcturus_engine_buffer *const *ptrs, unsigned count, BOOL syncOn)
+{
+	static int drifts;
+
+	for (unsigned i = 0; i < count; i++) {
+		ArcturusBuffer *obj = objs[i];
+		if (obj == nil || ptrs[i] == NULL || ![obj hakiosIsNoCopy]) continue;
+		void *caller = [obj hakiosCallerBytes];
+		NSUInteger callerLen = [obj hakiosCallerLength];
+		if (caller == NULL || callerLen == 0 || callerLen > (16u << 20)) continue;
+		uint64_t gpuLen = arcturus_engine_buffer_length(ptrs[i]);
+		void *gpu = arcturus_engine_buffer_contents(ptrs[i]);
+		if (gpu == NULL || gpuLen < callerLen) continue;
+		if (memcmp(gpu, caller, callerLen) != 0) {
+			if (__sync_fetch_and_add(&drifts, 1) < 32) {
+				char ghex[33], chex[33];
+				hm_hex_preview(ghex, sizeof(ghex), (const uint8_t *)gpu, callerLen, 0, 16);
+				hm_hex_preview(chex, sizeof(chex), (const uint8_t *)caller, callerLen, 0, 16);
+				hm_print("diag-nocopy: DRIFT stage=%s idx=%u len=%lu gpu=%s caller=%s\n",
+					 stage, i, (unsigned long)callerLen, ghex, chex);
+			}
+			if (syncOn) {
+				memcpy(gpu, caller, callerLen);
+			}
+		}
+	}
+}
+
+static void
+hm_diag_fa16(arcturus_engine_program *program, const char *progName,
+	     arcturus_engine_buffer *const *fsBufs, const uint64_t *fsOffs, unsigned fsCount,
+	     ArcturusTexture *const *fsTex, unsigned fsTexCount)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static BOOL progLogged;
+	static NSMutableSet *seenBuf5;
+	static NSMutableSet *seenUberg;
+	static unsigned fmt1Logged;
+
+	if (!hm_diag_icon_on() || !hm_is_iconservices() || progName == NULL || strstr(progName, "fa16dhipa4") == NULL) return;
+	pthread_mutex_lock(&lock);
+	if (!progLogged) {
+		char diag[512];
+		arcturus_engine_program_diag(program, diag, sizeof(diag));
+		hm_print("diag-prog: %s\n", diag);
+		progLogged = YES;
+		seenBuf5 = [[NSMutableSet alloc] init];
+		seenUberg = [[NSMutableSet alloc] init];
+	}
+	uint64_t buf5Len = 0, buf5Off = 0;
+	const uint8_t *buf5Base = NULL;
+	if (fsCount > 5 && fsBufs[5] != NULL) {
+		const uint64_t total = arcturus_engine_buffer_length(fsBufs[5]);
+		buf5Off = fsOffs[5];
+		if (buf5Off < total) {
+			buf5Len = total - buf5Off;
+			const uint8_t *raw = (const uint8_t *)arcturus_engine_buffer_contents(fsBufs[5]);
+			if (raw != NULL) buf5Base = raw + buf5Off;
+		}
+	}
+	if (buf5Base != NULL && [seenBuf5 count] < 32) {
+		char b0[33], b3840[33], b8192[33], b12032[33];
+		hm_hex_preview(b0, sizeof(b0), buf5Base, buf5Len, 0, 16);
+		hm_hex_preview(b3840, sizeof(b3840), buf5Base, buf5Len, 3840, 16);
+		hm_hex_preview(b8192, sizeof(b8192), buf5Base, buf5Len, 8192, 16);
+		hm_hex_preview(b12032, sizeof(b12032), buf5Base, buf5Len, 12032, 16);
+		NSString *key = [NSString stringWithFormat:@"%llu:%llu:%s:%s:%s:%s",
+				 (unsigned long long)buf5Len, (unsigned long long)buf5Off, b0, b3840, b8192, b12032];
+		if (![seenBuf5 containsObject:key]) {
+			[seenBuf5 addObject:key];
+			hm_print("diag-buf5: len=%llu off=%llu b0=%s b3840=%s b8192=%s b12032=%s\n",
+				 (unsigned long long)buf5Len, (unsigned long long)buf5Off, b0, b3840, b8192, b12032);
+		}
+	}
+	unsigned t0Fmt = 0;
+	if (fsTexCount > 0 && fsTex[0] != nil) t0Fmt = (unsigned)[fsTex[0] pixelFormat];
+	if (fsCount > 6 && fsBufs[6] != NULL) {
+		const uint64_t total6 = arcturus_engine_buffer_length(fsBufs[6]);
+		const uint64_t off6 = fsOffs[6];
+		const uint8_t *raw6 = (const uint8_t *)arcturus_engine_buffer_contents(fsBufs[6]);
+		if (raw6 != NULL && off6 + 32 <= total6) {
+			const uint8_t *p6 = raw6 + off6;
+			uint32_t r0, r1, f, d;
+			int16_t fc, fo, coff;
+			memcpy(&r0, p6 + 0, 4);
+			memcpy(&r1, p6 + 4, 4);
+			memcpy(&f, p6 + 8, 4);
+			memcpy(&d, p6 + 12, 4);
+			memcpy(&fc, p6 + 22, 2);
+			memcpy(&fo, p6 + 24, 2);
+			memcpy(&coff, p6 + 26, 2);
+			if ([seenUberg count] < 40) {
+				NSString *ukey = [NSString stringWithFormat:@"%08x:%08x:%08x:%08x:%d", r0, r1, f, d, (int)fc];
+				if (![seenUberg containsObject:ukey]) {
+					[seenUberg addObject:ukey];
+					hm_print("diag-uberg: r0=%08x r1=%08x f=%08x d=%08x fc=%d fo=%d coff=%d buf5_len=%llu buf5_off=%llu t0_fmt=%u\n",
+						 r0, r1, f, d, (int)fc, (int)fo, (int)coff,
+						 (unsigned long long)buf5Len, (unsigned long long)buf5Off, t0Fmt);
+				}
+			}
+			if (t0Fmt == MTLPixelFormatA8Unorm && fmt1Logged < 16) {
+				char b6hex[65], b5hex[33];
+				hm_hex_preview(b6hex, sizeof(b6hex), p6, 32, 0, 32);
+				hm_hex_preview(b5hex, sizeof(b5hex), buf5Base, buf5Len, 0, 16);
+				hm_print("diag-fmt1: t0=%lux%lu buf6=%s buf5_len=%llu buf5_off=%llu buf5_head=%s\n",
+					 (unsigned long)[fsTex[0] width], (unsigned long)[fsTex[0] height], b6hex,
+					 (unsigned long long)buf5Len, (unsigned long long)buf5Off, b5hex);
+				fmt1Logged++;
+			}
+		}
+	}
+	pthread_mutex_unlock(&lock);
+}
+
 /* boot-arg metal_dump=cfg:NAME (a diagnostic): for draws whose program's name holds NAME, the first 128 bytes of each
  * fragment buffer, each content once (40 at most). An uber shader's loops run as many times as its configuration's bytes
  * say, so what one of its draws costs is in this buffer, not in its code */
@@ -11914,6 +12102,12 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 	arcturus_engine_program *program = [_pipeline hakiosProgramFor:_fsBufPtr offsets:_fsOffsets count:_fsHighest];
 
 	hm_dump_config(arcturus_engine_program_name(program), _fsBufPtr, _fsOffsets, _fsHighest);
+	if (hm_nocopy_sync_on() || hm_diag_icon_on()) {
+		BOOL syncOn = hm_nocopy_sync_on();
+		hm_check_nocopy_stage("vs", _vsBuffers, _vsBufPtr, _vsHighest, syncOn);
+		hm_check_nocopy_stage("fs", _fsBuffers, _fsBufPtr, _fsHighest, syncOn);
+	}
+	hm_diag_fa16(program, arcturus_engine_program_name(program), _fsBufPtr, _fsOffsets, _fsHighest, _fsTextures, _fsHighestTexture);
 	hm_geom(arcturus_engine_program_name(program), _vsBufPtr, _vsOffsets, _vsHighest, (unsigned)count, (unsigned)instances, (unsigned)baseInstance, &_pass);
 	if (hm_trace_draw([_pipeline hakiosProgram], arcturus_engine_program_name([_pipeline hakiosProgram]), &_pass, _fsTexPtr, _fsHighestTexture, (unsigned)primitive, 0)) {
 		return;

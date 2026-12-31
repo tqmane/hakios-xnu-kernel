@@ -388,6 +388,8 @@ void arcturus_engine_program_free(arcturus_engine_program *program);
 /* the buffers made from the kernel and those taken again from a queue's pool since the last call, and the bytes made */
 void arcturus_engine_buffer_counts(unsigned *made, unsigned *reused, unsigned long long *bytes);
 const char *arcturus_engine_program_name(arcturus_engine_program *program);   /* "vs+fs" */
+/* one-line diagnostic summary of a compiled program's VS/FS IBO, output, and fbfetch layout */
+void arcturus_engine_program_diag(const arcturus_engine_program *program, char *out, size_t out_size);
 /* STAGE 0 = vertex, 1 = fragment: the resources that stage binds, as arcturus_engine_kernel_resource reports a kernel's */
 unsigned arcturus_engine_program_resource_count(arcturus_engine_program *program, unsigned stage);
 int arcturus_engine_program_resource(arcturus_engine_program *program, unsigned stage, unsigned i,

@@ -13,6 +13,9 @@
 #include <cstring>
 #include <initializer_list>
 #include <tuple>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 
 #include "arcturus-engine/a6xx.hpp"
 #include "arcturus-engine/command.hpp"
@@ -1210,6 +1213,21 @@ void tableStart(uint8_t* tableCpu) {
 
 // steps 1 to 3 of a pass: the batch start, the CCU set to sysmem, the pass begin -- what a draw and a Clear without a
 // draw both need before the 2D engine or the 3D pipe writes the target
+bool f16InfEnabled() {
+    static int on = -1;
+    if (on < 0) {
+        on = 0;
+#ifdef __APPLE__
+        char args[1024] = {0};
+        size_t size = sizeof(args) - 1;
+        if (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) == 0 && strstr(args, "metal_f16_inf=1") != nullptr) {
+            on = 1;
+        }
+#endif
+    }
+    return on != 0;
+}
+
 void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, const Options& o) {
     // 1. batch start: fd6_emit_restore (fd6_emit.cc:1090-1160) with turnip's tu6_init_hw as the second witness
     // (tu_cmd_buffer.cc:1584-1660): CP_SET_MODE 0; the three invalidates (fd6_cache_inv, fd6_emit.h:271-276; turnip's A6XX
@@ -1227,6 +1245,7 @@ void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, cons
         reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD, hlsqInvalidateCmdAll());
         stream.waitForIdle();
         for (const RegWrite& w : kStaticState) reg(stream, w.reg, w.value);
+        if (f16InfEnabled()) reg(stream, REG_A6XX_SP_FLOAT_CNTL, 0);
         {
             uint32_t w[3] = {setDrawState0(0, CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS, 0), 0, 0};
             stream.packet(CP_SET_DRAW_STATE, w, 3);
@@ -1295,6 +1314,9 @@ void seedBatchStaticRegs(CommandBuffer::RegShadow& regs, const Options& o) {
     }
     if (!o.ccuCntl) {
         regs.hold(REG_A6XX_RB_CCU_CNTL, rbCcuCntlSysmem() | (o.ccuConcurrentResolve ? A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE : 0u));
+    }
+    if (f16InfEnabled()) {
+        regs.hold(REG_A6XX_SP_FLOAT_CNTL, 0);
     }
 }
 

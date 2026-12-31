@@ -1557,6 +1557,38 @@ arcturus_engine_program* arcturus_engine_program_new(arcturus_engine_library* vs
 void arcturus_engine_program_free(arcturus_engine_program* p) { delete p; }
 const char* arcturus_engine_program_name(arcturus_engine_program* p) { return p->program->name.c_str(); }
 
+void arcturus_engine_program_diag(const arcturus_engine_program* p, char* out, size_t outSize) {
+    if (out == nullptr || outSize == 0) return;
+    out[0] = '\0';
+    if (p == nullptr || p->program == nullptr) return;
+    const Program& prog = p->program->program;
+    const Stage& vs = prog.vs;
+    const Stage& fs = prog.fs;
+    int off = snprintf(out, outSize,
+                       "name=%s vs(ssbo=%u ubo=%u words=%u) fs(ssbo=%u ubo=%u iboBase=%u words=%u "
+                       "ncolor=%u regid=%u/%u/%u half=%u/%u/%u fbRead=%u ntex=%u fbTargets=[",
+                       p->program->name.c_str(), vs.k.numSsbos, vs.k.numUbos, vs.k.numWords,
+                       fs.k.numSsbos, fs.k.numUbos, prog.fsIboBase, fs.k.numWords,
+                       fs.numColorOutputs,
+                       fs.colorRegid[0], fs.colorRegid[1], fs.colorRegid[2],
+                       fs.colorHalf[0], fs.colorHalf[1], fs.colorHalf[2],
+                       fs.fbRead, fs.k.numTextureSlots);
+    if (off < 0 || size_t(off) >= outSize) return;
+    size_t pos = size_t(off);
+    bool first = true;
+    for (uint32_t i = 0; i < fs.k.numTextureSlots && i < kMaxTextureSlots && pos + 1 < outSize; i++) {
+        if (fs.k.textures[i].fbTarget == 0) continue;
+        int w = snprintf(out + pos, outSize - pos, "%s%u->%u", first ? "" : ",", i, unsigned(fs.k.textures[i].fbTarget - 1));
+        if (w < 0 || size_t(w) >= outSize - pos) {
+            pos = outSize - 1;
+            break;
+        }
+        pos += size_t(w);
+        first = false;
+    }
+    if (pos + 1 < outSize) snprintf(out + pos, outSize - pos, "])");
+}
+
 // STAGE 0 is the vertex stage, 1 the fragment stage; another number has no resources
 static const CompiledStage* stageOf(arcturus_engine_program* p, unsigned stage) {
     return stage == 0 ? p->program->vs.get() : stage == 1 ? p->program->fs.get() : nullptr;
