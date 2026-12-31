@@ -9734,67 +9734,67 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 					pthread_mutex_unlock(&diagLock);
 				}
 			}
-		}
-		[diagOuts release];
-		for (NSArray *es in diagEdts) {
-			int pid = [[es objectAtIndex:0] intValue];
-			for (int which = 0; which < 2; which++) {
-				ArcturusTexture *st = [es objectAtIndex:1 + which];
-				const char *tag = (which == 0) ? "pre" : "post";
-				arcturus_engine_texture *at = [st hakiosTexture];
-				if (at == NULL) continue;
-				unsigned fmt = arcturus_engine_texture_format(at);
-				unsigned sw = arcturus_engine_texture_width(at);
-				unsigned sh = arcturus_engine_texture_height(at);
-				uint64_t bpr = arcturus_engine_texture_bytes_per_row(at);
-				unsigned bpp = arcturus_engine_texture_bytes_per_pixel(at);
-				const uint8_t *base = (const uint8_t *)arcturus_engine_texture_contents(at);
-				if (base == NULL || sw < 152 || sh < 4 || bpr < (uint64_t)sw * bpp) continue;
-				if (fmt == MTLPixelFormatRGBA16Float && bpp == 8) {
-					unsigned nzA = 0, geHalf = 0;
-					float maxA = -1.0e9f, minA = 1.0e9f;
-					for (unsigned y = 0; y < 4; y++) {
-						const uint16_t *row = (const uint16_t *)(base + (uint64_t)y * bpr);
-						for (unsigned x = 0; x < 152; x++) {
-							float a = hm_f16_to_f32(row[x * 4 + 3]);
-							if (a != 0.0f) nzA++;
-							if (a >= 0.5f) geHalf++;
-							if (a > maxA) maxA = a;
-							if (a < minA) minA = a;
+			for (NSArray *es in diagEdts) {
+				int pid = [[es objectAtIndex:0] intValue];
+				for (int which = 0; which < 2; which++) {
+					ArcturusTexture *st = [es objectAtIndex:1 + which];
+					const char *tag = (which == 0) ? "pre" : "post";
+					arcturus_engine_texture *at = [st hakiosTexture];
+					if (at == NULL) continue;
+					unsigned fmt = arcturus_engine_texture_format(at);
+					unsigned sw = arcturus_engine_texture_width(at);
+					unsigned sh = arcturus_engine_texture_height(at);
+					uint64_t bpr = arcturus_engine_texture_bytes_per_row(at);
+					unsigned bpp = arcturus_engine_texture_bytes_per_pixel(at);
+					const uint8_t *base = (const uint8_t *)arcturus_engine_texture_contents(at);
+					if (base == NULL || sw < 152 || sh < 4 || bpr < (uint64_t)sw * bpp) continue;
+					if (fmt == MTLPixelFormatRGBA16Float && bpp == 8) {
+						unsigned nzA = 0, geHalf = 0;
+						float maxA = -1.0e9f, minA = 1.0e9f;
+						for (unsigned y = 0; y < 4; y++) {
+							const uint16_t *row = (const uint16_t *)(base + (uint64_t)y * bpr);
+							for (unsigned x = 0; x < 152; x++) {
+								float a = hm_f16_to_f32(row[x * 4 + 3]);
+								if (a != 0.0f) nzA++;
+								if (a >= 0.5f) geHalf++;
+								if (a > maxA) maxA = a;
+								if (a < minA) minA = a;
+							}
 						}
-					}
-					const uint16_t *r2 = (const uint16_t *)(base + (uint64_t)2 * bpr);
-					const unsigned xs[4] = { 32, 64, 76, 96 };
-					float v[4][4];
-					for (int k = 0; k < 4; k++) {
-						for (int c = 0; c < 4; c++) v[k][c] = hm_f16_to_f32(r2[xs[k] * 4 + c]);
-					}
-					pthread_mutex_lock(&diagLock);
-					hm_print("diag-edt: id=%d %s nzA=%u geHalf=%u maxA=%.2f minA=%.2f y76[32]=(%.2f,%.2f,%.2f,%.2f) [64]=(%.2f,%.2f,%.2f,%.2f) [76]=(%.2f,%.2f,%.2f,%.2f) [96]=(%.2f,%.2f,%.2f,%.2f)\n",
-						 pid, tag, nzA, geHalf, maxA, minA,
-						 v[0][0], v[0][1], v[0][2], v[0][3],
-						 v[1][0], v[1][1], v[1][2], v[1][3],
-						 v[2][0], v[2][1], v[2][2], v[2][3],
-						 v[3][0], v[3][1], v[3][2], v[3][3]);
-					pthread_mutex_unlock(&diagLock);
-				} else if (fmt == MTLPixelFormatRG16Float && bpp == 4) {
-					unsigned notMax = 0, notInf = 0;
-					for (unsigned y = 0; y < 4; y++) {
-						const uint32_t *row = (const uint32_t *)(base + (uint64_t)y * bpr);
-						for (unsigned x = 0; x < 152; x++) {
-							uint32_t u = row[x];
-							if (u != 0x7bff7bffu) notMax++;
-							if ((u & 0x7fffu) != 0x7bffu) notInf++;
+						const uint16_t *r2 = (const uint16_t *)(base + (uint64_t)2 * bpr);
+						const unsigned xs[4] = { 32, 64, 76, 96 };
+						float v[4][4];
+						for (int k = 0; k < 4; k++) {
+							for (int c = 0; c < 4; c++) v[k][c] = hm_f16_to_f32(r2[xs[k] * 4 + c]);
 						}
+						pthread_mutex_lock(&diagLock);
+						hm_print("diag-edt: id=%d %s nzA=%u geHalf=%u maxA=%.2f minA=%.2f y76[32]=(%.2f,%.2f,%.2f,%.2f) [64]=(%.2f,%.2f,%.2f,%.2f) [76]=(%.2f,%.2f,%.2f,%.2f) [96]=(%.2f,%.2f,%.2f,%.2f)\n",
+							 pid, tag, nzA, geHalf, maxA, minA,
+							 v[0][0], v[0][1], v[0][2], v[0][3],
+							 v[1][0], v[1][1], v[1][2], v[1][3],
+							 v[2][0], v[2][1], v[2][2], v[2][3],
+							 v[3][0], v[3][1], v[3][2], v[3][3]);
+						pthread_mutex_unlock(&diagLock);
+					} else if (fmt == MTLPixelFormatRG16Float && bpp == 4) {
+						unsigned notMax = 0, notInf = 0;
+						for (unsigned y = 0; y < 4; y++) {
+							const uint32_t *row = (const uint32_t *)(base + (uint64_t)y * bpr);
+							for (unsigned x = 0; x < 152; x++) {
+								uint32_t u = row[x];
+								if (u != 0x7bff7bffu) notMax++;
+								if ((u & 0x7fffu) != 0x7bffu) notInf++;
+							}
+						}
+						const uint32_t *r2 = (const uint32_t *)(base + (uint64_t)2 * bpr);
+						pthread_mutex_lock(&diagLock);
+						hm_print("diag-edt: id=%d %s notMax=%u notInf=%u y76[32]=%08x [64]=%08x [76]=%08x [96]=%08x\n",
+							 pid, tag, notMax, notInf, r2[32], r2[64], r2[76], r2[96]);
+						pthread_mutex_unlock(&diagLock);
 					}
-					const uint32_t *r2 = (const uint32_t *)(base + (uint64_t)2 * bpr);
-					pthread_mutex_lock(&diagLock);
-					hm_print("diag-edt: id=%d %s notMax=%u notInf=%u y76[32]=%08x [64]=%08x [76]=%08x [96]=%08x\n",
-						 pid, tag, notMax, notInf, r2[32], r2[64], r2[76], r2[96]);
-					pthread_mutex_unlock(&diagLock);
 				}
 			}
 		}
+		[diagOuts release];
 		[diagEdts release];
 	}
 	/* the events this buffer signals, now that its work is done: before its handlers, which may read them */
