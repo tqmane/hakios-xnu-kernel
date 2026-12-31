@@ -67,6 +67,7 @@ extern void hakios_torch_quiesce(void);
 extern void hakios_bt_wcn6750_quiesce(void);
 extern void hakios_backlight_quiesce(void);
 extern void hakios_display_quiesce(void);   /* iokit/Kernel/MiniIOMobileFramebuffer.cpp: flipping undone */
+extern void hakios_display_freeze(void);    /* stop further framebuffer swaps before GPU teardown */
 extern void hakios_thermal_quiesce(void);
 extern void hakios_scmi_perf_quiesce(void);
 extern void hakios_camera_quiesce(void);
@@ -752,6 +753,7 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 	}
 	if (!as_panic) {
 		hakios_var_save_on_return();   /* the data volume kept, while the system is still whole */
+		hakios_display_freeze();       /* keep the final frame intact while daemons notice the GPU going away */
 		hakios_adreno_stop();          /* a GPU kept for the system is given back while there is a thread to wait in */
 		hakios_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
 		hakios_adsp_stop();            /* and the audio DSP */
@@ -823,6 +825,7 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
 			loader_log_putc(*c);
 		}
 		hakios_var_save_on_return();
+		hakios_display_freeze();
 		hakios_adreno_stop();
 		hakios_wifi_stop();
 		hakios_adsp_stop();

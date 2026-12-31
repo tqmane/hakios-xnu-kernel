@@ -2159,6 +2159,12 @@ hakios_springboard_init(void)
 			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 75LL * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 				clock_nudge("75s");
 			});
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 95LL * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+				clock_nudge("95s");
+			});
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 110LL * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+				clock_nudge("110s");
+			});
 			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 122LL * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 				clock_nudge("122s");
 			});

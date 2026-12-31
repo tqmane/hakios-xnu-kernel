@@ -260,6 +260,6 @@
 	boot {
 		fastboot-product = "lahaina";
 		cpus = <8>;
-		bootargs = "launchd_unsecure_cache=1", "debug=0x8", "console_screen=1", "arcturus_hud=0", "vm_compression_limit=65536", "th_trip=780", "th_clear=680", "poster_collections=1";
+		bootargs = "launchd_unsecure_cache=1", "debug=0x8", "console_screen=1", "arcturus_hud=0", "vm_compression_limit=65536", "th_trip=780", "th_clear=680", "poster_collections=1", "plain_vibrancy=1";
 	};
 };

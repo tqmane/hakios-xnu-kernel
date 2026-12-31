@@ -498,6 +498,7 @@ public:
 	IOLock *        fLock;
 	IOLock *        fFlipLock;
 	bool            fFlipQuiescing;
+	bool            fFrozen;
 	uint8_t *       fBase;                  /* the boot framebuffer: the panel */
 	uint8_t *       fBackBuffer;            /* RAM backbuffer for tear-free double buffering */
 	IOBufferMemoryDescriptor * fBackBufferDescriptor;
@@ -678,6 +679,7 @@ public:
 	MiniIOSurface * scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, uint64_t * address);
 public:
 	void flipQuiesce(void);
+	void flipFreeze(void);
 	virtual IOReturn configureReport(IOReportChannelList * channels, IOReportConfigureAction action, void * result,
 	    void * destination) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn updateReport(IOReportChannelList * channels, IOReportUpdateAction action, void * result,
@@ -1764,6 +1766,20 @@ IOMobileFramebuffer::scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, 
 	return *address != 0 && (*address & 63) == 0 ? s : NULL;
 }
 
+/* Freeze framebuffer swaps before stopping the GPU on return to the loader so a
+ * restarting daemon cannot overwrite the last good frame with a software spinner. */
+void
+IOMobileFramebuffer::flipFreeze(void)
+{
+	if (fLock != NULL) {
+		IOLockLock(fLock);
+	}
+	fFrozen = true;
+	if (fLock != NULL) {
+		IOLockUnlock(fLock);
+	}
+}
+
 /* Before the kernel gives the phone back to the loader: the frame on the panel put into the firmware's buffer, which is
  * shown again -- the loader and the UEFI draw into that one (loader_return.c) */
 void
@@ -1811,6 +1827,14 @@ hakios_display_poll_settle(void)
 {
 	if (gFlipping != NULL) {
 		gFlipping->pollFlipSettle();
+	}
+}
+
+extern "C" void
+hakios_display_freeze(void)
+{
+	if (gFlipping != NULL) {
+		gFlipping->flipFreeze();
 	}
 }
 
@@ -2671,6 +2695,9 @@ IOMobileFramebuffer::presenter(void)
 void
 IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 {
+	if (fFrozen) {
+		return;
+	}
 	hakios_cpufreq_hint();                  /* (a frame: the interface moves -- board/cpufreq.c GOV_HINT_MS) */
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
 	uint64_t began = mach_absolute_time(), nanos, ready, shown, composed, drawn;
