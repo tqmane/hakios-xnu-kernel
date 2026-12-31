@@ -12900,7 +12900,7 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 			const uint8_t *rawv0 = (const uint8_t *)arcturus_engine_buffer_contents(_vsBufPtr[0]);
 			if (rawv0 != NULL && _vsOffsets[0] < lv0) hm_hex_preview(vb0hex, sizeof(vb0hex), rawv0, lv0, _vsOffsets[0], 16);
 		}
-		if (_hasViewport) snprintf(vpstr, sizeof(vpstr), "%.0f,%.0f,%.0f,%.0f", _viewport.originX, _viewport.originY, _viewport.width, _viewport.height);
+		if (_hasViewport) snprintf(vpstr, sizeof(vpstr), "%.0f,%.0f,%.0f,%.0f", _viewport.x, _viewport.y, _viewport.width, _viewport.height);
 		if (_hasScissor) snprintf(scstr, sizeof(scstr), "%lu,%lu,%lu,%lu", (unsigned long)_scissor.x, (unsigned long)_scissor.y, (unsigned long)_scissor.width, (unsigned long)_scissor.height);
 		uint64_t b5len = 0;
 		if (_fsHighest > 5 && _fsBufPtr[5] != NULL) {
