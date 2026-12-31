@@ -1592,10 +1592,22 @@ void arcturus_engine_program_diag(const arcturus_engine_program* p, char* out, s
         else pos = outSize - 1;
     }
     if (pos + 1 < outSize) {
-        snprintf(out + pos, outSize - pos, " dt=%u pvt=%u cl=%u reg=%u/%u bs=%u ep=%u",
+        int w = snprintf(out + pos, outSize - pos, " dt=%u pvt=%u cl=%u reg=%u/%u bs=%u ep=%u",
                  unsigned(fs.k.doubleThreadsize), unsigned(fs.k.pvtmemSize), unsigned(fs.k.constlen),
                  unsigned(fs.k.maxReg), unsigned(fs.k.maxHalfReg), unsigned(fs.k.branchstackHw),
                  unsigned(fs.k.earlyPreamble));
+        if (w > 0 && size_t(w) < outSize - pos) pos += size_t(w);
+        else pos = outSize - 1;
+    }
+    if (pos + 1 < outSize) {
+        const ColorBlend& b0 = prog.blend;
+        const ColorBlend& b1 = prog.moreBlend[0];
+        const ColorBlend& b2 = prog.moreBlend[1];
+        snprintf(out + pos, outSize - pos,
+                 " bl=[%u:%u/%u/%u/0x%x,%u:%u/%u/%u/0x%x,%u:%u/%u/%u/0x%x]",
+                 unsigned(b0.enabled), b0.rgbOp, b0.srcRgb, b0.dstRgb, b0.writeMask,
+                 unsigned(b1.enabled), b1.rgbOp, b1.srcRgb, b1.dstRgb, b1.writeMask,
+                 unsigned(b2.enabled), b2.rgbOp, b2.srcRgb, b2.dstRgb, b2.writeMask);
     }
 }
 

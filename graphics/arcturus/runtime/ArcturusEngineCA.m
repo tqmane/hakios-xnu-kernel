@@ -2173,7 +2173,7 @@ HM_REFUSES_OUT_LOUD
 - (ArcturusBuffer *)hakiosArenaBytes:(const void *)bytes length:(NSUInteger)length offset:(NSUInteger *)offset;
 - (void)hakiosTurnAtCommit:(id)texture;
 - (void)hakiosNoteNoCopyWriteBack:(id)obj;
-- (void)hakiosNoteDiagOutTarget:(ArcturusTexture *)texture passId:(int)passId loadAction:(NSUInteger)load att1:(NSUInteger)att1 att2:(NSUInteger)att2 att2Tex:(id)att2Tex draws:(NSMutableArray *)draws;
+- (void)hakiosNoteDiagOutTarget:(ArcturusTexture *)texture passId:(int)passId loadAction:(NSUInteger)load att1:(NSUInteger)att1 att2:(NSUInteger)att2 att2Tex:(id)att2Tex draws:(NSMutableArray *)draws stripC0:(id)stripC0 stripA1:(id)stripA1 stripA2:(id)stripA2 att1Load:(NSUInteger)att1Load att2Load:(NSUInteger)att2Load;
 - (arcturus_engine_cb *)hakiosCommandBuffer;
 - (double)hakiosCreatedAt;
 @end
@@ -2263,6 +2263,9 @@ HM_REFUSES_OUT_LOUD
 	BOOL _inPathDraw;                           /* -hakiosPathDraw: is drawing (its draw is not judged again) */
 	BOOL _vsTexDirty;                           /* vertex textures/samplers need syncing to core before draw */
 	NSMutableArray *_diagDraws;                 /* metal_diag_icon=1: per-pass draw history for iconservicesagent */
+	ArcturusTexture *_diagStripC0, *_diagStripA1, *_diagStripA2;
+	ArcturusTexture *_diagSrcA1, *_diagSrcA2;
+	unsigned _diagStripCount;
 }
 - (instancetype)initWithHakiosCommandBuffer:(ArcturusCommandBuffer *)commandBuffer pass:(const struct arcturus_engine_render_pass *)pass
 			       colorTexture:(ArcturusTexture *)texture;
@@ -2270,6 +2273,7 @@ HM_REFUSES_OUT_LOUD
 			       colorTexture:(ArcturusTexture *)texture sub:(arcturus_engine_cb *)sub;
 - (void)hakiosTakeResolves:(MTLRenderPassDescriptor *)descriptor;
 - (void)hakiosSetDiagDraws:(NSMutableArray *)draws;
+- (void)hakiosSetDiagStripsC0:(ArcturusTexture *)s0 a1:(ArcturusTexture *)s1 a2:(ArcturusTexture *)s2 srcA1:(ArcturusTexture *)t1 srcA2:(ArcturusTexture *)t2;
 @end
 
 /* ============================================================================================================
@@ -4659,6 +4663,35 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 							  (unsigned)[c alphaBlendOperation], (unsigned)[c sourceRGBBlendFactor],
 							  (unsigned)[c destinationRGBBlendFactor], (unsigned)[c sourceAlphaBlendFactor],
 							  (unsigned)[c destinationAlphaBlendFactor], (unsigned)[c writeMask]);
+		}
+		if (hm_diag_icon_on() && hm_is_iconservices()) {
+			static pthread_mutex_t pipeDiagLock = PTHREAD_MUTEX_INITIALIZER;
+			static NSMutableSet *seenPipeDiag;
+			MTLRenderPipelineColorAttachmentDescriptor *c1 = [[descriptor colorAttachments] objectAtIndexedSubscript:1];
+			MTLRenderPipelineColorAttachmentDescriptor *c2 = [[descriptor colorAttachments] objectAtIndexedSubscript:2];
+			unsigned pf0 = (unsigned)[c0 pixelFormat], pf1 = c1 != nil ? (unsigned)[c1 pixelFormat] : 0, pf2 = c2 != nil ? (unsigned)[c2 pixelFormat] : 0;
+			unsigned wm0 = (unsigned)[c0 writeMask], wm1 = c1 != nil ? (unsigned)[c1 writeMask] : 0, wm2 = c2 != nil ? (unsigned)[c2 writeMask] : 0;
+			unsigned be0 = [c0 isBlendingEnabled] ? 1 : 0, be1 = (c1 != nil && [c1 isBlendingEnabled]) ? 1 : 0, be2 = (c2 != nil && [c2 isBlendingEnabled]) ? 1 : 0;
+			arcturus_engine_constant pfc[64];
+			unsigned pfcc = hm_function_constants([descriptor fragmentFunction], pfc, 64);
+			uint32_t pr0 = 0, pr1 = 0, prt2 = 0;
+			if (pfcc > 0 && pfc[0].index == 0) {
+				pr0 = (uint32_t)(pfc[0].bits & 0xffffffffu);
+				pr1 = (uint32_t)((pfc[0].bits >> 32) & 0xffffffffu);
+				prt2 = (pr1 >> 14) & 2u;
+			}
+			char pdiag[640];
+			arcturus_engine_program_diag(program, pdiag, sizeof(pdiag));
+			NSString *pkey = [NSString stringWithFormat:@"%u/%u/%u:%x/%x/%x:%u/%u/%u:%08x:%08x:%s",
+					  pf0, pf1, pf2, wm0, wm1, wm2, be0, be1, be2, pr0, pr1, pdiag];
+			pthread_mutex_lock(&pipeDiagLock);
+			if (seenPipeDiag == nil) seenPipeDiag = [[NSMutableSet alloc] init];
+			if ([seenPipeDiag count] < 120 && ![seenPipeDiag containsObject:pkey]) {
+				[seenPipeDiag addObject:pkey];
+				hm_print("diag-pipe: pf=%u/%u/%u wm=%x/%x/%x be=%u/%u/%u fc0=%08x:%08x rt2=%u %s\n",
+					 pf0, pf1, pf2, wm0, wm1, wm2, be0, be1, be2, pr0, pr1, prt2, pdiag);
+			}
+			pthread_mutex_unlock(&pipeDiagLock);
 		}
 	}
 	if (hm_fps_on() || hm_tracing()) {
@@ -7990,12 +8023,14 @@ hm_shadow_target(id t, id<MTLCommandBuffer> cb)
 	}
 }
 
-- (void)hakiosNoteDiagOutTarget:(ArcturusTexture *)texture passId:(int)passId loadAction:(NSUInteger)load att1:(NSUInteger)att1 att2:(NSUInteger)att2 att2Tex:(id)att2Tex draws:(NSMutableArray *)draws
+- (void)hakiosNoteDiagOutTarget:(ArcturusTexture *)texture passId:(int)passId loadAction:(NSUInteger)load att1:(NSUInteger)att1 att2:(NSUInteger)att2 att2Tex:(id)att2Tex draws:(NSMutableArray *)draws stripC0:(id)stripC0 stripA1:(id)stripA1 stripA2:(id)stripA2 att1Load:(NSUInteger)att1Load att2Load:(NSUInteger)att2Load
 {
 	if (texture == nil) return;
 	@synchronized (self) {
 		if (_diagOutTargets == nil) _diagOutTargets = [[NSMutableArray alloc] init];
-		[_diagOutTargets addObject:@[ @(passId), texture, @(load), @(att1), @(att2), draws != nil ? draws : @[], att2Tex != nil ? att2Tex : [NSNull null] ]];
+		[_diagOutTargets addObject:@[ @(passId), texture, @(load), @(att1), @(att2), draws != nil ? draws : @[], att2Tex != nil ? att2Tex : [NSNull null],
+					      stripC0 != nil ? stripC0 : [NSNull null], stripA1 != nil ? stripA1 : [NSNull null], stripA2 != nil ? stripA2 : [NSNull null],
+					      @(att1Load), @(att2Load) ]];
 	}
 }
 
@@ -8127,12 +8162,40 @@ hm_shadow_targets(MTLRenderPassDescriptor *d, id<MTLCommandBuffer> cb)
 					if (pid < 1200) {
 						MTLRenderPassColorAttachmentDescriptor *c1 = [[descriptor colorAttachments] objectAtIndexedSubscript:1];
 						MTLRenderPassColorAttachmentDescriptor *c2 = [[descriptor colorAttachments] objectAtIndexedSubscript:2];
+						id t1 = (c1 != nil) ? [c1 texture] : nil;
 						id t2 = (c2 != nil) ? [c2 texture] : nil;
-						NSUInteger a1 = (c1 != nil && [c1 texture] != nil) ? [[c1 texture] pixelFormat] : 0;
-						NSUInteger a2 = t2 != nil ? [t2 pixelFormat] : 0;
+						NSUInteger a1 = (t1 != nil) ? [t1 pixelFormat] : 0;
+						NSUInteger a2 = (t2 != nil) ? [t2 pixelFormat] : 0;
+						NSUInteger a1l = (c1 != nil) ? [c1 loadAction] : 0;
+						NSUInteger a2l = (c2 != nil) ? [c2 loadAction] : 0;
 						NSMutableArray *draws = [NSMutableArray array];
+						ArcturusTexture *stripC0 = nil, *stripA1 = nil, *stripA2 = nil;
+						if (w >= 128 && w <= 256 && h >= 128 && h <= 256 &&
+						    [t0 pixelFormat] == MTLPixelFormatRGBA16Float &&
+						    a1 == MTLPixelFormatRG32Float && a2 == MTLPixelFormatRGBA16Float &&
+						    [c0 loadAction] == MTLLoadActionLoad &&
+						    [t1 isKindOfClass:[ArcturusTexture class]] && [t2 isKindOfClass:[ArcturusTexture class]]) {
+							MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:w height:32 mipmapped:NO];
+							td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+							td.storageMode = MTLStorageModeShared;
+							stripC0 = [[self device] newTextureWithDescriptor:td];
+							td.pixelFormat = MTLPixelFormatRG32Float;
+							stripA1 = [[self device] newTextureWithDescriptor:td];
+							td.pixelFormat = MTLPixelFormatRGBA16Float;
+							stripA2 = [[self device] newTextureWithDescriptor:td];
+							if (stripC0 != nil && stripA1 != nil && stripA2 != nil) {
+								[encoder hakiosSetDiagStripsC0:stripC0 a1:stripA1 a2:stripA2 srcA1:(ArcturusTexture *)t1 srcA2:(ArcturusTexture *)t2];
+							} else {
+								[stripC0 release]; stripC0 = nil;
+								[stripA1 release]; stripA1 = nil;
+								[stripA2 release]; stripA2 = nil;
+							}
+						}
 						[encoder hakiosSetDiagDraws:draws];
-						[self hakiosNoteDiagOutTarget:(ArcturusTexture *)t0 passId:pid loadAction:[c0 loadAction] att1:a1 att2:a2 att2Tex:(pid <= 20 ? t2 : nil) draws:draws];
+						[self hakiosNoteDiagOutTarget:(ArcturusTexture *)t0 passId:pid loadAction:[c0 loadAction] att1:a1 att2:a2 att2Tex:(pid <= 20 ? t2 : nil) draws:draws stripC0:stripC0 stripA1:stripA1 stripA2:stripA2 att1Load:a1l att2Load:a2l];
+						[stripC0 release];
+						[stripA1 release];
+						[stripA2 release];
 					}
 				}
 			}
@@ -9530,8 +9593,9 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 						else if (b16 > 0.85f && g16 > 0.35f && r16 < 0.10f && r64 > 0.90f && g64 > 0.90f && b64 > 0.90f) cat = 6;
 						else if (g16 > 0.85f && r16 > 0.20f && r16 < 0.45f && b16 > 0.30f && b16 < 0.55f) cat = 7;
 					}
-					BOOL early = (pid == 9 || pid == 14);
+					BOOL early = (pid <= 3 || pid == 9 || pid == 14);
 					BOOL dumpDraws = NO;
+					BOOL dumpStrips = NO;
 					const char *dumpTag = NULL;
 					pthread_mutex_lock(&diagLock);
 					BOOL wantOrig1 = (origin == 1 && f16Orig1Lines < 60);
@@ -9551,12 +9615,57 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 					} else if (cat >= 0 && catCount[cat] < 1) {
 						catCount[cat]++;
 						dumpDraws = YES;
+						dumpStrips = YES;
 						dumpTag = kCats[cat];
 					}
 					if (dumpDraws) {
 						NSUInteger lim = [draws count] < 36 ? [draws count] : 36;
 						for (NSUInteger di = 0; di < lim; di++) {
 							hm_print("diag-draw: [%s id=%d #%u] %s\n", dumpTag, pid, (unsigned)di, [[draws objectAtIndex:di] UTF8String]);
+						}
+					}
+					if (dumpStrips && [entry count] >= 12) {
+						id sc0o = [entry objectAtIndex:7];
+						id sa1o = [entry objectAtIndex:8];
+						id sa2o = [entry objectAtIndex:9];
+						int a1ld = [[entry objectAtIndex:10] intValue];
+						int a2ld = [[entry objectAtIndex:11] intValue];
+						if ([sc0o isKindOfClass:[ArcturusTexture class]] &&
+						    [sa1o isKindOfClass:[ArcturusTexture class]] &&
+						    [sa2o isKindOfClass:[ArcturusTexture class]]) {
+							arcturus_engine_texture *sc0 = [(ArcturusTexture *)sc0o hakiosTexture];
+							arcturus_engine_texture *sa1 = [(ArcturusTexture *)sa1o hakiosTexture];
+							arcturus_engine_texture *sa2 = [(ArcturusTexture *)sa2o hakiosTexture];
+							const uint8_t *b0 = sc0 ? (const uint8_t *)arcturus_engine_texture_contents(sc0) : NULL;
+							const uint8_t *b1 = sa1 ? (const uint8_t *)arcturus_engine_texture_contents(sa1) : NULL;
+							const uint8_t *b2 = sa2 ? (const uint8_t *)arcturus_engine_texture_contents(sa2) : NULL;
+							uint64_t r0p = sc0 ? arcturus_engine_texture_bytes_per_row(sc0) : 0;
+							uint64_t r1p = sa1 ? arcturus_engine_texture_bytes_per_row(sa1) : 0;
+							uint64_t r2p = sa2 ? arcturus_engine_texture_bytes_per_row(sa2) : 0;
+							unsigned sw = sc0 ? arcturus_engine_texture_width(sc0) : 0;
+							if (b0 != NULL && b1 != NULL && b2 != NULL && sw > 0) {
+								unsigned x16 = 16 < sw ? 16 : sw - 1;
+								unsigned x64 = 64 < sw ? 64 : sw - 1;
+								unsigned x88 = 88 < sw ? 88 : sw - 1;
+								NSUInteger slim = [draws count] < 16 ? [draws count] : 16;
+								hm_print("diag-step: [%s id=%d HDR] a1ld=%d a2ld=%d sw=%u nd=%lu\n",
+									 dumpTag, pid, a1ld, a2ld, sw, (unsigned long)[draws count]);
+								for (NSUInteger k = 0; k < slim; k++) {
+									const uint16_t *cA = (const uint16_t *)(b0 + (uint64_t)(k * 2) * r0p);
+									const uint16_t *cB = (const uint16_t *)(b0 + (uint64_t)(k * 2 + 1) * r0p);
+									const float *fA = (const float *)(b1 + (uint64_t)(k * 2) * r1p);
+									const float *fB = (const float *)(b1 + (uint64_t)(k * 2 + 1) * r1p);
+									const uint16_t *lA = (const uint16_t *)(b2 + (uint64_t)(k * 2) * r2p);
+									hm_print("diag-step: [%s id=%d #%u] c0(16)=(%.2f,%.2f,%.2f) c0(64)=(%.2f,%.2f,%.2f,%.2f) c0(88,48)=(%.2f,%.2f,%.2f,%.2f) a1(64)=(%.3f,%.3f) a1(88,48)=(%.3f,%.3f) a2(64)=(%.2f,%.2f,%.2f,%.2f)\n",
+										 dumpTag, pid, (unsigned)k,
+										 hm_f16_to_f32(cA[x16*4+0]), hm_f16_to_f32(cA[x16*4+1]), hm_f16_to_f32(cA[x16*4+2]),
+										 hm_f16_to_f32(cA[x64*4+0]), hm_f16_to_f32(cA[x64*4+1]), hm_f16_to_f32(cA[x64*4+2]), hm_f16_to_f32(cA[x64*4+3]),
+										 hm_f16_to_f32(cB[x88*4+0]), hm_f16_to_f32(cB[x88*4+1]), hm_f16_to_f32(cB[x88*4+2]), hm_f16_to_f32(cB[x88*4+3]),
+										 fA[x64*2+0], fA[x64*2+1],
+										 fB[x88*2+0], fB[x88*2+1],
+										 hm_f16_to_f32(lA[x64*4+0]), hm_f16_to_f32(lA[x64*4+1]), hm_f16_to_f32(lA[x64*4+2]), hm_f16_to_f32(lA[x64*4+3]));
+								}
+							}
 						}
 					}
 					pthread_mutex_unlock(&diagLock);
@@ -11659,6 +11768,19 @@ hm_prewarm_start(void)
 	_diagDraws = draws;
 }
 
+- (void)hakiosSetDiagStripsC0:(ArcturusTexture *)s0 a1:(ArcturusTexture *)s1 a2:(ArcturusTexture *)s2 srcA1:(ArcturusTexture *)t1 srcA2:(ArcturusTexture *)t2
+{
+	[s0 retain]; [_diagStripC0 release]; _diagStripC0 = s0;
+	[s1 retain]; [_diagStripA1 release]; _diagStripA1 = s1;
+	[s2 retain]; [_diagStripA2 release]; _diagStripA2 = s2;
+	[t1 retain]; [_diagSrcA1 release]; _diagSrcA1 = t1;
+	[t2 retain]; [_diagSrcA2 release]; _diagSrcA2 = t2;
+	_diagStripCount = 0;
+	_pass.store_action = (unsigned)MTLStoreActionStore;
+	_pass.more[0].store_action = (unsigned)MTLStoreActionStore;
+	_pass.more[1].store_action = (unsigned)MTLStoreActionStore;
+}
+
 - (void)dealloc
 {
 	for (unsigned i = 0; i < 8; i++) {
@@ -11682,6 +11804,11 @@ hm_prewarm_start(void)
 	[_scratch release];
 	[_visibilityCounted release];
 	[_diagDraws release];
+	[_diagStripC0 release];
+	[_diagStripA1 release];
+	[_diagStripA2 release];
+	[_diagSrcA1 release];
+	[_diagSrcA2 release];
 	ca_paths_end(&_mask);
 	[super dealloc];
 }
@@ -12751,21 +12878,30 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 		}
 		unsigned bm = (r1 >> 16) & 0x3fffu;
 		unsigned c2w = (r1 >> 15) & 1u;
-		char ghex[49] = "-", fhex[33] = "-", b5h[9] = "-", t0c[20] = "-";
+		char ghex[97] = "-", fhex[33] = "-", vb0hex[33] = "-", b5h[9] = "-", t0c[20] = "-";
+		char vpstr[64] = "-", scstr[48] = "-";
 		uint64_t off0 = _fsHighest > 0 ? _fsOffsets[0] : 0;
 		uint64_t off3 = _fsHighest > 3 ? _fsOffsets[3] : 0;
 		uint64_t off5 = _fsHighest > 5 ? _fsOffsets[5] : 0;
+		uint64_t off6 = _fsHighest > 6 ? _fsOffsets[6] : 0;
 		if (_fsHighest > 0 && _fsBufPtr[0] != NULL) {
 			uint64_t l0 = arcturus_engine_buffer_length(_fsBufPtr[0]);
 			const uint8_t *raw0 = (const uint8_t *)arcturus_engine_buffer_contents(_fsBufPtr[0]);
 			uint64_t goff = off0 + (uint64_t)(coff >= 0 ? coff : 0);
-			if (raw0 != NULL && goff < l0) hm_hex_preview(ghex, sizeof(ghex), raw0, l0, goff, 24);
+			if (raw0 != NULL && goff < l0) hm_hex_preview(ghex, sizeof(ghex), raw0, l0, goff, 48);
 		}
 		if (_fsHighest > 3 && _fsBufPtr[3] != NULL) {
 			uint64_t l3 = arcturus_engine_buffer_length(_fsBufPtr[3]);
 			const uint8_t *raw3 = (const uint8_t *)arcturus_engine_buffer_contents(_fsBufPtr[3]);
 			if (raw3 != NULL && off3 < l3) hm_hex_preview(fhex, sizeof(fhex), raw3, l3, off3, 16);
 		}
+		if (_vsHighest > 0 && _vsBufPtr[0] != NULL) {
+			uint64_t lv0 = arcturus_engine_buffer_length(_vsBufPtr[0]);
+			const uint8_t *rawv0 = (const uint8_t *)arcturus_engine_buffer_contents(_vsBufPtr[0]);
+			if (rawv0 != NULL && _vsOffsets[0] < lv0) hm_hex_preview(vb0hex, sizeof(vb0hex), rawv0, lv0, _vsOffsets[0], 16);
+		}
+		if (_hasViewport) snprintf(vpstr, sizeof(vpstr), "%.0f,%.0f,%.0f,%.0f", _viewport.originX, _viewport.originY, _viewport.width, _viewport.height);
+		if (_hasScissor) snprintf(scstr, sizeof(scstr), "%lu,%lu,%lu,%lu", (unsigned long)_scissor.x, (unsigned long)_scissor.y, (unsigned long)_scissor.width, (unsigned long)_scissor.height);
 		uint64_t b5len = 0;
 		if (_fsHighest > 5 && _fsBufPtr[5] != NULL) {
 			uint64_t l5 = arcturus_engine_buffer_length(_fsBufPtr[5]);
@@ -12796,11 +12932,14 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 		if (_fsHighestTexture > 2 && _fsTextures[2] != NULL) t2f = (unsigned)[_fsTextures[2] pixelFormat];
 		if (_fsHighestTexture > 3 && _fsTextures[3] != NULL) t3f = (unsigned)[_fsTextures[3] pixelFormat];
 		NSString *rec = [NSString stringWithFormat:
-			@"prog=%s v=%u i=%u ix=%d r0=%08x r1=%08x bm=%u c2=%u f=%08x d=%08x op=%d/%d/%d fc=%d fo=%d coff=%d b5=%llu:%s t0=%u:%ux%u:%u(%s) t1=%u t2=%u t3=%u g=%s fb=%s",
+			@"prog=%s v=%u i=%u ix=%d r0=%08x r1=%08x bm=%u c2=%u f=%08x d=%08x op=%d/%d/%d fc=%d fo=%d coff=%d b0o=%llu b6o=%llu a1l=%u/%u vp=%s sc=%s b5=%llu:%s t0=%u:%ux%u:%u(%s) t1=%u t2=%u t3=%u vb0=%s g=%s fb=%s",
 			shortName, (unsigned)count, (unsigned)instances, indexBuffer != nil ? 1 : 0,
 			r0, r1, bm, c2w, ff, dd, s0, s1, fop, fc, fo, coff,
+			(unsigned long long)off0, (unsigned long long)off6,
+			_pass.more[0].load_action, _pass.more[1].load_action,
+			vpstr, scstr,
 			(unsigned long long)b5len, b5h,
-			t0f, t0w, t0h, t0o, t0c, t1f, t2f, t3f, ghex, fhex];
+			t0f, t0w, t0h, t0o, t0c, t1f, t2f, t3f, vb0hex, ghex, fhex];
 		[_diagDraws addObject:rec];
 	}
 	hm_geom(arcturus_engine_program_name(program), _vsBufPtr, _vsOffsets, _vsHighest, (unsigned)count, (unsigned)instances, (unsigned)baseInstance, &_pass);
@@ -12852,6 +12991,59 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 		return;
 	}
 	hm_spend_clears(&_pass);   /* the fills are recorded: the pass's later draws load what they left */
+	if (_diagStripC0 != nil && _diagStripCount < 16 && _sub == NULL) {
+		unsigned k = _diagStripCount++;
+		unsigned tw = arcturus_engine_texture_width(_pass.color0);
+		unsigned th = arcturus_engine_texture_height(_pass.color0);
+		unsigned yA = 64 < th ? 64 : th - 1;
+		unsigned yB = 48 < th ? 48 : th - 1;
+		_pass.load_action = (unsigned)MTLLoadActionLoad;
+		_pass.more[0].load_action = (unsigned)MTLLoadActionLoad;
+		_pass.more[1].load_action = (unsigned)MTLLoadActionLoad;
+		arcturus_engine_texture *s0t = [_diagStripC0 hakiosTexture];
+		unsigned s0w = arcturus_engine_texture_width(s0t);
+		unsigned cw = tw < s0w ? tw : s0w;
+		if (cw > 0 && th > 0) {
+			if (arcturus_engine_cb_blit(cb, _pass.color0, 0, 0, yA, cw, 1, s0t, 0, 0, k * 2, cw, 1, 0) != 0)
+				hm_print("diag-step: blit c0 yA failed: %s\n", arcturus_engine_error());
+			if (arcturus_engine_cb_blit(cb, _pass.color0, 0, 0, yB, cw, 1, s0t, 0, 0, k * 2 + 1, cw, 1, 0) != 0)
+				hm_print("diag-step: blit c0 yB failed: %s\n", arcturus_engine_error());
+		}
+		if (_pass.more[0].texture != NULL && _diagStripA1 != nil) {
+			arcturus_engine_texture *s1t = [_diagStripA1 hakiosTexture];
+			unsigned a1w = arcturus_engine_texture_width(_pass.more[0].texture);
+			unsigned a1h = arcturus_engine_texture_height(_pass.more[0].texture);
+			unsigned s1w = arcturus_engine_texture_width(s1t);
+			unsigned w1 = cw < a1w ? cw : a1w;
+			if (w1 > s1w) w1 = s1w;
+			unsigned y1A = yA < a1h ? yA : a1h - 1;
+			unsigned y1B = yB < a1h ? yB : a1h - 1;
+			if (w1 > 0 && a1h > 0 &&
+			    arcturus_engine_texture_format(_pass.more[0].texture) == arcturus_engine_texture_format(s1t)) {
+				if (arcturus_engine_cb_blit(cb, _pass.more[0].texture, 0, 0, y1A, w1, 1, s1t, 0, 0, k * 2, w1, 1, 0) != 0)
+					hm_print("diag-step: blit a1 yA failed: %s\n", arcturus_engine_error());
+				if (arcturus_engine_cb_blit(cb, _pass.more[0].texture, 0, 0, y1B, w1, 1, s1t, 0, 0, k * 2 + 1, w1, 1, 0) != 0)
+					hm_print("diag-step: blit a1 yB failed: %s\n", arcturus_engine_error());
+			}
+		}
+		if (_pass.more[1].texture != NULL && _diagStripA2 != nil) {
+			arcturus_engine_texture *s2t = [_diagStripA2 hakiosTexture];
+			unsigned a2w = arcturus_engine_texture_width(_pass.more[1].texture);
+			unsigned a2h = arcturus_engine_texture_height(_pass.more[1].texture);
+			unsigned s2w = arcturus_engine_texture_width(s2t);
+			unsigned w2 = cw < a2w ? cw : a2w;
+			if (w2 > s2w) w2 = s2w;
+			unsigned y2A = yA < a2h ? yA : a2h - 1;
+			unsigned y2B = yB < a2h ? yB : a2h - 1;
+			if (w2 > 0 && a2h > 0 &&
+			    arcturus_engine_texture_format(_pass.more[1].texture) == arcturus_engine_texture_format(s2t)) {
+				if (arcturus_engine_cb_blit(cb, _pass.more[1].texture, 0, 0, y2A, w2, 1, s2t, 0, 0, k * 2, w2, 1, 0) != 0)
+					hm_print("diag-step: blit a2 yA failed: %s\n", arcturus_engine_error());
+				if (arcturus_engine_cb_blit(cb, _pass.more[1].texture, 0, 0, y2B, w2, 1, s2t, 0, 0, k * 2 + 1, w2, 1, 0) != 0)
+					hm_print("diag-step: blit a2 yB failed: %s\n", arcturus_engine_error());
+			}
+		}
+	}
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)primitive vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count
